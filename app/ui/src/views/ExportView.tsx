@@ -1,8 +1,9 @@
-import { ArrowLeft, CircleCheck, Download, FolderOpen, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ArrowLeft, CircleCheck, Download, FolderOpen, Lock, ShieldAlert, ShieldCheck, TriangleAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { backend } from "../api";
 import { SeverityBadge } from "../components/Badges";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { ErrorCallout, Loading } from "../components/Feedback";
 import { formatBytes } from "../lib/format";
 import { errorText, useAsync } from "../lib/useAsync";
@@ -20,6 +21,15 @@ export function ExportView() {
   const result = useJobs((s) => (Number.isFinite(jobId) ? (s.jobs[jobId]?.result as unknown as ExportResultDto | undefined) : undefined));
   const [path, setPath] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [plain, setPlain] = useState(false);
+  const [confirmPlain, setConfirmPlain] = useState(false);
+  // Volumen de origen, para saber si está cifrado.
+  const volume = useAsync(async () => {
+    const r = await backend.getRebuild(id);
+    const s = await backend.getSession(r.sessionId);
+    return backend.getVolume(s.volumeId);
+  }, [id]);
+  const encrypted = !!volume.data?.encrypted;
 
   useEffect(() => {
     if (rebuild.data && rebuild.data.status !== "done") {
@@ -105,7 +115,19 @@ export function ExportView() {
           <li><CircleCheck aria-hidden /> Nunca se sobrescribe un archivo existente.</li>
           <li><CircleCheck aria-hidden /> Al terminar, la imagen nueva se analiza de nuevo para confirmar que quedó sana.</li>
           <li><CircleCheck aria-hidden /> Hace falta espacio para una copia completa (los tramos vacíos no ocupan disco).</li>
+          {encrypted && !plain && (
+            <li><Lock aria-hidden /> El volumen está cifrado: la copia sale <strong>cifrada</strong>, con la misma cabecera y la misma contraseña.</li>
+          )}
         </ul>
+        {encrypted && (
+          <label className="row checkbox">
+            <input type="checkbox" checked={plain} onChange={(e) => (e.target.checked ? setConfirmPlain(true) : setPlain(false))} />
+            <span>Exportar sin cifrar (solo el volumen descifrado)</span>
+          </label>
+        )}
+        {plain && (
+          <p className="callout callout--warn"><TriangleAlert aria-hidden /> La imagen nueva quedará <strong>sin cifrar</strong>: cualquiera que tenga el archivo podrá leer su contenido.</p>
+        )}
         <label className="field">
           <span>Guardar como</span>
           <div className="row">
@@ -115,12 +137,18 @@ export function ExportView() {
         </label>
         <div className="row">
           <button className="btn btn--primary" disabled={!path.trim() || job.starting}
-            onClick={() => job.start("export", () => backend.startExport(id, path.trim()), { rebuildId: id })}>
+            onClick={() => job.start("export", () => backend.startExport(id, path.trim(), encrypted && plain), { rebuildId: id })}>
             <Download aria-hidden /> {job.starting ? "Iniciando…" : "Exportar y verificar"}
           </button>
         </div>
       </section>
       {(job.error || error) && <ErrorCallout title="No se pudo exportar" message={job.error ?? error ?? ""} />}
+      {confirmPlain && (
+        <ConfirmDialog title="¿Exportar sin cifrar?" confirmLabel="Exportar sin cifrar" tone="write"
+          onCancel={() => setConfirmPlain(false)} onConfirm={() => { setPlain(true); setConfirmPlain(false); }}>
+          La copia contendrá el volumen descifrado. Úsalo solo si vas a guardarla en un lugar seguro o la necesitas para otra herramienta.
+        </ConfirmDialog>
+      )}
     </>
   );
 }

@@ -5,7 +5,8 @@
 #
 # 1. Navegador (Playwright + Chromium) contra la UI con el motor simulado: app/e2e/demo.js.
 # 2. App de escritorio real (Tauri + WebKitGTK vía tauri-driver) contra el motor real:
-#    real_app.py, real_health.py y real_repair.py, cada una con su propia base de datos.
+#    real_app.py, real_health.py, real_repair.py y real_crypto.py (si hay cryptsetup),
+#    cada una con su propia base de datos.
 #
 # Requisitos: la app compilada en modo debug (target/debug/blocksmith), las fixtures
 # (blocksmith-corruptor gen), Xvfb, dbus-run-session, tauri-driver, WebKitWebDriver,
@@ -92,5 +93,18 @@ run_real real_health BLOCKSMITH_HEALTH_REPLAY="$ROOT/app/e2e/replay-demo.json" -
 cp "$FIX/dañado-folder-record-lost.img" "$WORK/repair.img"
 run_real real_repair BLOCKSMITH_TX_FAIL_AFTER=2 -- \
   "$APP" "$WORK/repair.img" "$WORK/data-real_repair/dev.blocksmith.desktop/blocksmith.sqlite3" "$OUT/real_repair"
+
+# Volumen cifrado: HFS+ dañado cifrado con LUKS2 por cryptsetup (en frío, sin device-mapper).
+if command -v cryptsetup >/dev/null; then
+  cp "$FIX/dañado-folder-and-thread-lost.img" "$WORK/cifrado.img"
+  truncate -s +4M "$WORK/cifrado.img"
+  printf '%s' "clave e2e" >"$WORK/pass"
+  cryptsetup reencrypt --batch-mode --encrypt --type luks2 --reduce-device-size 4M \
+    --luks2-metadata-size 16k --luks2-keyslots-size 1m --sector-size 4096 \
+    --pbkdf argon2id --pbkdf-memory 32768 --pbkdf-force-iterations 4 --key-file "$WORK/pass" "$WORK/cifrado.img"
+  run_real real_crypto -- "$APP" "$WORK/cifrado.img" "clave e2e" "$OUT/real_crypto"
+else
+  echo "cryptsetup no está instalado: se omite real_crypto"
+fi
 
 echo "Todas las pruebas de extremo a extremo pasan. Capturas en $OUT"

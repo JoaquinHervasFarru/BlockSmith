@@ -15,6 +15,7 @@ const groups: { label: string; items: Item[] }[] = [
       { to: "/", label: "Imágenes", icon: <HardDrive /> },
       { to: "/historial", label: "Historial", icon: <History /> },
       { to: "/transacciones", label: "Transacciones", icon: <Undo2 />, count: -2 },
+      { to: "/cifrado", label: "Cabeceras de cifrado", icon: <KeyRound /> },
     ],
   },
   {
@@ -28,7 +29,6 @@ const groups: { label: string; items: Item[] }[] = [
     label: "Próximamente",
     items: [
       { to: "/recuperacion", label: "Recuperar archivos", icon: <LifeBuoy /> },
-      { to: "/cifrado", label: "Cabeceras de cifrado", icon: <KeyRound /> },
       { to: "/arranque", label: "Medio de arranque", icon: <HardDriveDownload /> },
     ],
   },

@@ -13,6 +13,7 @@ import { SessionResults } from "./views/SessionResults";
 import { SettingsView } from "./views/SettingsView";
 import { TransactionsView } from "./views/TransactionsView";
 import { VolumeDetail } from "./views/VolumeDetail";
+import { EncryptionHeadersView } from "./views/EncryptionHeadersView";
 
 // El detalle de disco carga recharts bajo demanda.
 // HashRouter: funciona igual en el navegador y en el protocolo personalizado de Tauri.
@@ -35,7 +36,7 @@ const router = createHashRouter([
       { path: "recuperacion", element: <Placeholder title="Recuperar archivos" phase="F8" description="Copia de lo recuperable a otro disco; selector de checkpoint en APFS." /> },
       { path: "transacciones", element: <TransactionsView /> },
       { path: "reconstruccion/:id/aplicar", element: <ApplyView /> },
-      { path: "cifrado", element: <Placeholder title="Cabeceras de cifrado" phase="F6b" description="Estado de las copias de cabecera de BitLocker, LUKS y Core Storage." /> },
+      { path: "cifrado", element: <EncryptionHeadersView /> },
       { path: "arranque", element: <Placeholder title="Medio de arranque" phase="F9" description="Crear un USB BlockSmith Live o preparar un disco externo con macOS." /> },
       { path: "*", element: <Placeholder title="Página no encontrada" phase="—" description="Esta ruta no existe." /> },
     ],

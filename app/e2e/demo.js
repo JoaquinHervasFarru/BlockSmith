@@ -126,6 +126,49 @@ const BASE = process.env.BLOCKSMITH_URL || 'http://localhost:1420';
   await p.getByText(/Reparado y verificado/).waitFor();
   await step('20-reparado');
 
+  // Volumen cifrado: bloqueado → clave mala → desbloqueo → análisis; exportación cifrada por defecto.
+  await p.goto(BASE + '/#/');
+  await p.getByRole('link', { name: /Volumen cifrado/ }).first().click();
+  await p.getByText('Cifrado · LUKS2').waitFor();
+  if (await p.getByRole('button', { name: /Analizar volumen/ }).count()) throw new Error('bloqueado no debe ofrecer analizar');
+  await step('21-cifrado-bloqueado');
+  await p.getByRole('button', { name: /Desbloquear…/ }).click();
+  await p.getByLabel('Contraseña', { exact: true }).fill('no es esta');
+  await p.getByRole('button', { name: /^Desbloquear$/ }).click();
+  await p.getByRole('alert').getByText(/no es correcta/).waitFor();
+  await step('22-clave-incorrecta');
+  await p.getByLabel('Contraseña', { exact: true }).fill('blocksmith');
+  await p.getByRole('button', { name: /^Desbloquear$/ }).click();
+  await p.getByRole('heading', { name: 'Disco externo' }).waitFor();
+  await p.getByText('Desbloqueado en esta sesión').waitFor();
+  await step('23-desbloqueado');
+  await p.getByRole('button', { name: /Analizar volumen/ }).click();
+  await p.waitForURL(/#\/sesion\/\d+/, { timeout: 15000 });
+  await p.getByRole('button', { name: /Planificar reconstrucción/ }).click();
+  await p.waitForURL(/#\/reconstruccion\/\d+$/, { timeout: 15000 });
+  await p.getByRole('link', { name: /Exportar/ }).first().click();
+  await p.getByText(/la copia sale/).waitFor();
+  await p.getByText('Exportar sin cifrar (solo el volumen descifrado)').click();
+  await p.getByRole('alertdialog').getByText('¿Exportar sin cifrar?').waitFor();
+  await step('24-exportar-en-claro');
+  await p.getByRole('button', { name: 'Cancelar' }).click();
+  if (await p.getByText(/quedará/).count()) throw new Error('cancelar no debe activar la exportación en claro');
+
+  // Vista 16: copia secundaria dañada → reparar desde la primaria con confirmación.
+  await p.goto(BASE + '/#/cifrado');
+  await p.getByText('Dañada', { exact: true }).waitFor();
+  await step('25-cabeceras');
+  await p.getByRole('button', { name: /Reparar con la otra copia/ }).click();
+  const fix = p.getByRole('button', { name: /^Reparar la cabecera$/ });
+  if (await fix.isEnabled()) throw new Error('reparar debe exigir el nombre');
+  await p.getByLabel('Nombre del volumen para confirmar').fill('Disco externo');
+  await step('26-confirmar-reparacion');
+  await fix.click();
+  await p.waitForURL(/#\/cifrado\?trabajo=/, { timeout: 15000 });
+  await p.getByRole('heading', { name: 'Cabecera reparada' }).waitFor();
+  if (await p.getByText('Dañada', { exact: true }).count()) throw new Error('tras reparar no debe quedar ninguna copia dañada');
+  await step('27-cabecera-reparada');
+
   console.log(errors.length ? 'ERRORES:\n' + errors.join('\n') : 'SIN ERRORES DE CONSOLA');
   await b.close();
 })().catch(e => { console.error('FALLO:', e.message); process.exit(1); });

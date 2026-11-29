@@ -43,7 +43,7 @@ export const tauriBackend: Backend = {
   suggestExportPath: (rebuildId) => invoke("suggest_export_path", { rebuildId }),
   startScan: (volumeId) => invoke("start_scan", { volumeId }),
   startPlan: (sessionId) => invoke("start_plan", { sessionId }),
-  startExport: (rebuildId, outPath) => invoke("start_export", { rebuildId, outPath }),
+  startExport: (rebuildId, outPath, plain) => invoke("start_export", { rebuildId, outPath, plain: plain ?? false }),
   cancelJob: (jobId) => invoke("cancel_job", { jobId }),
   writeReport: (sessionId, format, path) => invoke("write_report", { sessionId, format, path: path ?? null }),
   listReports: (sessionId) => invoke("list_reports", { sessionId }),
@@ -64,6 +64,20 @@ export const tauriBackend: Backend = {
   startTxRollback: (txId, force) => invoke("start_tx_rollback", { txId, force }),
   startTxComplete: (txId) => invoke("start_tx_complete", { txId }),
   listOpenDevices: () => invoke("list_open_devices"),
+  async pickFile(title) {
+    const r = await open({ multiple: false, directory: false, title });
+    return typeof r === "string" ? r : null;
+  },
+  unlockVolume: (volumeId, secret) =>
+    invoke("unlock_volume", {
+      volumeId,
+      password: "password" in secret ? secret.password : null,
+      keyFile: "keyFile" in secret ? secret.keyFile : null,
+    }),
+  lockVolume: (volumeId) => invoke("lock_volume", { volumeId }),
+  listEncryptionLayers: () => invoke("list_encryption_layers"),
+  backupEncryptionHeader: (volumeId, outPath) => invoke("backup_encryption_header", { volumeId, outPath }),
+  startHeaderRepair: (volumeId, backupPath, confirm) => invoke("start_header_repair", { volumeId, backupPath, confirm }),
   onHealthUpdated: (cb) => listen("health-updated", () => cb()),
 
   onJobProgress: (cb) => listen<JobProgressEvent>("job-progress", (e) => cb(e.payload)),

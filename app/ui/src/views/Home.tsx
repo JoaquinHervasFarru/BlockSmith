@@ -2,7 +2,7 @@ import { Disc3, FolderOpen, HardDrive, History, Info, Trash2, Undo2, X } from "l
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { backend } from "../api";
-import { FsBadge, SeverityCountBadges } from "../components/Badges";
+import { EncryptionBadge, FsBadge, SeverityCountBadges } from "../components/Badges";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EmptyState, ErrorCallout, Loading } from "../components/Feedback";
 import { StatTile } from "../components/StatTile";
@@ -182,8 +182,9 @@ function SourceCard({ source, onRemove }: { source: SourceDto; onRemove: () => v
             <li key={v.id}>
               <Link to={`/volumen/${v.id}`} className="source-card__volume">
                 <div className="row">
-                  <strong className="grow truncate">{v.name ?? "Volumen sin nombre"}</strong>
+                  <strong className="grow truncate">{v.name ?? (v.encrypted ? "Volumen cifrado" : "Volumen sin nombre")}</strong>
                   <FsBadge fs={v.fsType} />
+                  <EncryptionBadge layer={v.encryption} />
                 </div>
                 {v.totalBlocks > 0 && (
                   <div className={"meter" + (ratio > 0.9 ? " meter--crit" : ratio > 0.8 ? " meter--warn" : "")}>
@@ -191,7 +192,9 @@ function SourceCard({ source, onRemove }: { source: SourceDto; onRemove: () => v
                   </div>
                 )}
                 <p className="subtle">
-                  {v.totalBlocks > 0 ? `${formatBytes((v.totalBlocks - v.freeBlocks) * v.blockSize)} usados de ${formatBytes(v.totalBlocks * v.blockSize)}` : "Tamaño no disponible"}
+                  {v.totalBlocks > 0
+                    ? `${formatBytes((v.totalBlocks - v.freeBlocks) * v.blockSize)} usados de ${formatBytes(v.totalBlocks * v.blockSize)}`
+                    : v.encrypted && !v.encryption?.unlocked ? "Bloqueado: ábrelo para desbloquearlo" : "Tamaño no disponible"}
                   {v.fileCount != null && ` · ${formatNumber(v.fileCount)} archivos`}
                 </p>
                 {v.lastSession ? (

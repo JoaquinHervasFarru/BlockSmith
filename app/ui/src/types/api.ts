@@ -44,9 +44,49 @@ export interface VolumeDto {
   journaled: boolean;
   journalState: string;
   encrypted: boolean;
+  /** Capa de cifrado (solo tipos y estado, nunca claves). */
+  encryption: EncryptionLayerDto | null;
   capabilities: CapabilitiesDto;
   lastSession: SessionSummaryDto | null;
 }
+
+export interface HeaderCopyDto {
+  label: string;
+  offset: number;
+  ok: boolean;
+  detail: string | null;
+}
+
+export interface EncryptionLayerDto {
+  id: number;
+  volumeId: number;
+  scheme: "bitlocker" | "luks1" | "luks2" | "corestorage" | "apfs" | "fscrypt" | "veracrypt" | "hardware";
+  cipher: string | null;
+  headerOk: boolean;
+  backupHeadersOk: boolean;
+  protectors: ("tpm" | "password" | "recovery" | "keyfile")[];
+  detectedAt: string;
+  uuid: string | null;
+  label: string | null;
+  keyslots: number;
+  dataOffset: number;
+  copies: HeaderCopyDto[];
+  /** Desbloqueado en esta sesión de la app; la clave solo está en memoria. */
+  unlocked: boolean;
+  /** Hay una copia buena de la cabecera con la que reparar la dañada. */
+  repairable: boolean;
+  /** Texto que hay que escribir para confirmar una reparación. */
+  confirmName: string;
+}
+
+export interface HeaderRepairDto {
+  layer: EncryptionLayerDto;
+  bytesWritten: number;
+  undoLogPath: string;
+}
+
+/** Secreto para desbloquear: una contraseña o la ruta de un archivo de clave. */
+export type UnlockSecret = { password: string } | { keyFile: string };
 
 export interface SourceDto {
   id: number;
@@ -174,7 +214,7 @@ export interface AppInfo {
   phase: string;
 }
 
-export type JobKind = "scan" | "plan" | "export" | "health" | "repair" | "rollback" | "complete";
+export type JobKind = "scan" | "plan" | "export" | "health" | "repair" | "rollback" | "complete" | "header_repair";
 
 export interface JobProgressEvent {
   jobId: number;

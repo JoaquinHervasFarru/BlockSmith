@@ -105,9 +105,9 @@ fn capabilities(fs_type: &str) -> CapabilitiesDto {
             scan: "yes",
             recover: "no",
             rebuild: "yes",
-            write_in_place: "no",
+            write_in_place: "yes",
             note: Some(
-                "La reconstrucción se exporta a una imagen nueva; la escritura directa llega en una fase posterior."
+                "La reconstrucción se puede exportar a una imagen nueva o aplicar en el propio origen, con copia de deshacer."
                     .into(),
             ),
         },
@@ -365,6 +365,10 @@ impl Core {
             .ok_or_else(|| CoreError::NotFound(format!("volumen {id} no encontrado")))?;
         if v.encrypted {
             v.encryption = self.encryption_layer(id)?;
+            // Bloqueado: aunque ya se sepa qué contiene, no se puede leer hasta desbloquearlo.
+            if !v.encryption.as_ref().is_some_and(|l| l.unlocked) {
+                v.capabilities = capabilities("unknown");
+            }
         }
         let last: Option<i64> = self
             .db

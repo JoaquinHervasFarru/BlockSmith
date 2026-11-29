@@ -17,10 +17,11 @@ const PHASES: Record<JobKind, string[]> = {
     "Escribiendo el directorio nuevo", "Actualizando la cabecera del volumen", "Liberando los bloques antiguos", "Verificando el volumen"],
   rollback: ["Revirtiendo la transacción"],
   complete: ["Completando la transacción", "Verificando el volumen"],
+  header_repair: ["Leyendo las cabeceras", "Escribiendo la cabecera", "Comprobando la cabecera reparada"],
 };
 
 /** Trabajos cuyas fases intermedias del motor (p. ej. el re-análisis) no se muestran como pasos propios. */
-const FIXED_STEPS = new Set<JobKind>(["repair", "rollback", "complete"]);
+const FIXED_STEPS = new Set<JobKind>(["repair", "rollback", "complete", "header_repair"]);
 
 /** Adónde ir al terminar cada tipo de trabajo. */
 function destination(kind: JobKind, result: Record<string, unknown> | null, jobId: number): string | null {
@@ -30,6 +31,7 @@ function destination(kind: JobKind, result: Record<string, unknown> | null, jobI
   if (kind === "health") return "/salud";
   if (kind === "repair") return `/reconstruccion/${result.rebuildId}/aplicar?trabajo=${jobId}`;
   if (kind === "rollback" || kind === "complete") return "/transacciones";
+  if (kind === "header_repair") return `/cifrado?trabajo=${jobId}`;
   return `/reconstruccion/${result.rebuildId}/exportar?trabajo=${jobId}`;
 }
 

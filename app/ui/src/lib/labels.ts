@@ -34,11 +34,12 @@ export const jobKindLabel: Record<string, string> = {
   scan: "Análisis del volumen", plan: "Plan de reconstrucción", export: "Exportación de la imagen reparada",
   health: "Lectura de la salud de los discos",
   repair: "Reparación en el origen", rollback: "Reversión de una transacción", complete: "Compleción de una transacción",
+  header_repair: "Reparación de la cabecera de cifrado",
 };
 
 /** Etiqueta del sistema de archivos para cualquier cadena del backend. */
 export const fsName = (fs: string) =>
-  ({ hfsplus: "HFS+", hfsx: "HFSX", apfs: "APFS", ntfs: "NTFS", ext4: "ext4" } as Record<string, string>)[fs] ?? fs;
+  ({ hfsplus: "HFS+", hfsx: "HFSX", apfs: "APFS", ntfs: "NTFS", ext4: "ext4", unknown: "Cifrado" } as Record<string, string>)[fs] ?? fs;
 
 export const readStatusLabel: Record<string, string> = {
   ok: "Leído", unsupported: "Sin datos S.M.A.R.T.", permission: "Sin permisos", failed: "Error de lectura",

@@ -47,7 +47,7 @@ export function SeverityCountBadges({ counts }: { counts: SeverityCounts }) {
   );
 }
 
-export function EncryptionBadge({ layer }: { layer: EncryptionLayer | null }) {
+export function EncryptionBadge({ layer }: { layer: Pick<EncryptionLayer, "scheme" | "unlocked"> | null }) {
   if (!layer) return null;
   if (layer.scheme === "hardware") {
     return <span className="badge" title="Cifrado gestionado por el propio disco o el chip de seguridad"><Lock aria-hidden /> Hardware</span>;

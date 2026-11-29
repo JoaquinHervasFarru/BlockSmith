@@ -7,7 +7,7 @@ import * as mock from "../mocks/data";
 import type { TreeNode } from "../types/models";
 import type {
   AlertDto, ChangeKey, DeviceOptionDto, PreflightDto, TxDto, DiffDto, DiskDto, NvmeHealthDto, RuleDto, SnapshotDto, FindingDto, JobFinishedEvent, JobKind, JobProgressEvent, RebuildDto, ReportDto, SessionDto,
-  SettingsDto, SourceDto, TreeNodeDto, VolumeDto,
+  SettingsDto, SourceDto, TreeNodeDto, VolumeDto, EncryptionLayerDto,
 } from "../types/api";
 import type { Backend } from "./backend";
 
@@ -16,8 +16,8 @@ const clone = <T,>(v: T): T => structuredClone(v);
 const nowIso = () => new Date().toISOString().replace(/\.\d+Z$/, "Z");
 
 const HFS_CAPS = {
-  scan: "yes", recover: "no", rebuild: "yes", writeInPlace: "no",
-  note: "La reconstrucción se exporta a una imagen nueva; la escritura directa llega en una fase posterior.",
+  scan: "yes", recover: "no", rebuild: "yes", writeInPlace: "yes",
+  note: "La reconstrucción se puede exportar a una imagen nueva o aplicar en el propio origen, con copia de deshacer.",
 } as const;
 const EXT4_CAPS = { scan: "no", recover: "no", rebuild: "no", writeInPlace: "no", note: "El análisis de ext4 llegará en una fase posterior." } as const;
 
@@ -30,6 +30,7 @@ const PHASES: Record<JobKind, string[]> = {
     "Escribiendo el directorio nuevo", "Actualizando la cabecera del volumen", "Liberando los bloques antiguos", "Verificando el volumen"],
   rollback: ["Revirtiendo la transacción"],
   complete: ["Completando la transacción", "Verificando el volumen"],
+  header_repair: ["Leyendo las cabeceras", "Escribiendo la cabecera", "Comprobando la cabecera reparada"],
 };
 
 // ── Escritura directa (F5) ─────────────────────────────────────────────────
@@ -112,8 +113,34 @@ function volume(id: number, sourceId: number, name: string, fsType: string, file
   return {
     id, sourceId, partitionIndex: fsType === "ext4" ? 1 : null, offsetBytes: 0, lengthBytes: totalBlocks * 4096, fsType, name,
     blockSize: 4096, totalBlocks, freeBlocks, fileCount: files, folderCount: folders, caseSensitive: false,
-    journaled: fsType !== "ext4", journalState: "clean", encrypted: false,
+    journaled: fsType !== "ext4", journalState: "clean", encrypted: false, encryption: null,
     capabilities: { ...(fsType === "ext4" ? EXT4_CAPS : HFS_CAPS) }, lastSession: null,
+  };
+}
+
+/** Contraseña del disco cifrado de demostración. */
+export const MOCK_PASSWORD = "blocksmith";
+const LOCKED_CAPS = {
+  scan: "no", recover: "no", rebuild: "no", writeInPlace: "no",
+  note: "Volumen cifrado: desbloquéalo con su contraseña o su clave para ver qué contiene.",
+} as const;
+
+function encryptedVolume(id: number, sourceId: number): VolumeDto {
+  const layer: EncryptionLayerDto = {
+    id, volumeId: id, scheme: "luks2", cipher: "aes-xts-plain64 (512 bits, sectores de 4096 B)", headerOk: true,
+    backupHeadersOk: false, protectors: ["password", "keyfile"], detectedAt: "2026-11-18T09:12:00Z",
+    uuid: "3f1c9a2e-7b41-4d0e-9a55-1e2f8c7d6b10", label: null, keyslots: 2, dataOffset: 16_777_216,
+    copies: [
+      { label: "Cabecera primaria", offset: 0, ok: true, detail: "secuencia 13" },
+      { label: "Cabecera secundaria", offset: 16_384, ok: false, detail: "la suma de comprobación no coincide" },
+    ],
+    unlocked: false, repairable: true, confirmName: `volumen ${id}`,
+  };
+  return {
+    ...volume(id, sourceId, "", "unknown", 0, 0, 0, 0),
+    name: null, fileCount: null, folderCount: null, blockSize: 0, journaled: false, journalState: "none",
+    partitionIndex: 1, offsetBytes: 1_048_576, lengthBytes: 999_999_000_000, encrypted: true, encryption: layer,
+    capabilities: { ...LOCKED_CAPS },
   };
 }
 
@@ -133,6 +160,11 @@ const state: State = {
       id: 3, kind: "raw_image", path: "/home/usuario/imagenes/portatil-home.img", sizeBytes: 256_000_000_000,
       label: "portatil-home.img", addedAt: "2026-11-10T16:45:00Z", partitionScheme: "gpt", exists: true,
       volumes: [volume(3, 3, "home", "ext4", 640_221, 71_090, 62_499_840, 19_004_233)],
+    },
+    {
+      id: 4, kind: "raw_image", path: "/home/usuario/imagenes/disco-externo-cifrado.img", sizeBytes: 1_000_204_886_016,
+      label: "disco-externo-cifrado.img", addedAt: "2026-11-18T09:12:00Z", partitionScheme: "gpt", exists: true,
+      volumes: [encryptedVolume(4, 4)],
     },
   ],
   sessions: [
@@ -160,7 +192,7 @@ const state: State = {
   ],
   reports: [],
   settings: { outputDir: "/home/usuario/BlockSmith", theme: "system", logLevel: "info", exportEncryptedByDefault: true, healthCheckOnStart: true, undoDir: "" },
-  damaged: new Set([1]),
+  damaged: new Set([1, 4]),
   nextId: 100,
 };
 state.sources[1]!.volumes[0]!.lastSession = { id: 1, status: "exported", startedAt: "2026-09-04T11:25:00Z", finishedAt: "2026-09-04T11:39:02Z", counts: { critical: 0, minor: 1, cosmetic: 1 } };
@@ -372,7 +404,7 @@ export const mockBackend: Backend = {
       return { rebuildId: id };
     });
   },
-  async startExport(rebuildId, outPath) {
+  async startExport(rebuildId, outPath, _plain) {
     const r = rebuildOf(rebuildId);
     r.status = "exporting";
     return runJob("export", () => {
@@ -538,5 +570,54 @@ export const mockBackend: Backend = {
   async onJobFinished(cb) {
     finishedCbs.add(cb);
     return () => finishedCbs.delete(cb);
+  },
+
+  async pickFile(title) {
+    await wait(150);
+    return /clave/i.test(title) ? "/home/usuario/claves/disco-externo.key" : "/home/usuario/BlockSmith/cabecera-disco-externo.luks";
+  },
+  async unlockVolume(volumeId, secret) {
+    await wait(700);
+    const v = findVolume(volumeId);
+    if (!v.encryption) throw new Error("este volumen no tiene una cabecera de cifrado reconocible");
+    const ok = "password" in secret ? secret.password === MOCK_PASSWORD : secret.keyFile.endsWith(".key");
+    if (!ok) throw new Error("la contraseña o la clave no es correcta");
+    Object.assign(v, {
+      fsType: "hfsplus", name: "Disco externo", fileCount: 318_204, folderCount: 21_877, blockSize: 4096,
+      totalBlocks: 244_137_984, freeBlocks: 88_120_311, journaled: true, journalState: "clean",
+      capabilities: { ...HFS_CAPS },
+    });
+    v.encryption.unlocked = true;
+    v.encryption.confirmName = "Disco externo";
+    return clone(v);
+  },
+  async lockVolume(volumeId) {
+    await wait(100);
+    const v = findVolume(volumeId);
+    if (v.encryption) v.encryption.unlocked = false;
+    v.capabilities = { ...LOCKED_CAPS };
+    return clone(v);
+  },
+  async listEncryptionLayers() {
+    await wait(150);
+    return clone(state.sources.flatMap((s) => s.volumes).flatMap((v) => (v.encryption ? [v.encryption] : [])));
+  },
+  async backupEncryptionHeader(_volumeId, outPath) {
+    await wait(250);
+    return outPath;
+  },
+  async startHeaderRepair(volumeId, backupPath, confirm) {
+    const v = findVolume(volumeId);
+    const l = v.encryption;
+    if (!l) throw new Error("este volumen no está cifrado");
+    if (confirm.trim() !== l.confirmName) throw new Error(`para confirmar escribe exactamente el nombre del volumen: «${l.confirmName}»`);
+    if (!backupPath && !l.repairable) throw new Error("no hay ninguna copia dañada que reparar");
+    return runJob("header_repair", () => {
+      l.copies.forEach((c) => { c.ok = true; c.detail = "secuencia 14"; });
+      l.headerOk = true;
+      l.backupHeadersOk = true;
+      l.repairable = false;
+      return { layer: clone(l), bytesWritten: backupPath ? 16_777_216 : 16_384, undoLogPath: "/home/usuario/BlockSmith/deshacer/blocksmith-cabecera-v4.undo" };
+    });
   },
 };
