@@ -13,14 +13,14 @@ use zeroize::Zeroizing;
 
 use crate::CryptoError;
 
-enum Aes {
+pub(crate) enum Aes {
     A128(Aes128),
     A192(Aes192),
     A256(Aes256),
 }
 
 impl Aes {
-    fn new(key: &[u8]) -> Result<Self, CryptoError> {
+    pub(crate) fn new(key: &[u8]) -> Result<Self, CryptoError> {
         Ok(match key.len() {
             16 => Self::A128(Aes128::new(GenericArray::from_slice(key))),
             24 => Self::A192(Aes192::new(GenericArray::from_slice(key))),
@@ -28,7 +28,7 @@ impl Aes {
             n => return Err(CryptoError::BadHeader(format!("clave AES de {n} bytes"))),
         })
     }
-    fn encrypt(&self, b: &mut [u8]) {
+    pub(crate) fn encrypt(&self, b: &mut [u8]) {
         let b = GenericArray::from_mut_slice(b);
         match self {
             Self::A128(c) => c.encrypt_block(b),
@@ -59,6 +59,8 @@ enum IvMode {
     Plain,
     /// AES(sha256(clave), número de sector de 64 bits).
     Essiv,
+    /// AES(clave, offset en bytes del sector): «encrypted byte-offset IV» de BitLocker.
+    Eboiv,
 }
 
 enum Mode {
@@ -102,6 +104,7 @@ impl SectorCipher {
             "plain64" => IvMode::Plain64,
             "plain" => IvMode::Plain,
             "essiv:sha256" => IvMode::Essiv,
+            "eboiv" => IvMode::Eboiv,
             _ => return Err(unsupported()),
         };
         if !(512..=4096).contains(&sector_size) || !sector_size.is_power_of_two() {
@@ -117,11 +120,10 @@ impl SectorCipher {
                 })
             }
             ("cbc", _) => {
-                let essiv = if iv == IvMode::Essiv {
-                    let salt = Zeroizing::new(Sha256::digest(key).to_vec());
-                    Some(Box::new(Aes::new(&salt)?))
-                } else {
-                    None
+                let essiv = match iv {
+                    IvMode::Essiv => Some(Box::new(Aes::new(&Zeroizing::new(Sha256::digest(key).to_vec()))?)),
+                    IvMode::Eboiv => Some(Box::new(Aes::new(key)?)),
+                    _ => None,
                 };
                 Mode::Cbc { aes: Box::new(Aes::new(key)?), essiv }
             }
@@ -150,8 +152,10 @@ impl SectorCipher {
         match self.iv {
             IvMode::Plain64 | IvMode::Essiv => iv[..8].copy_from_slice(&n.to_le_bytes()),
             IvMode::Plain => iv[..4].copy_from_slice(&(n as u32).to_le_bytes()),
+            // Offset en bytes del sector dentro del área.
+            IvMode::Eboiv => iv[..8].copy_from_slice(&(index * self.sector_size as u64).to_le_bytes()),
         }
-        if let (IvMode::Essiv, Mode::Cbc { essiv: Some(e), .. }) = (self.iv, &self.mode) {
+        if let (IvMode::Essiv | IvMode::Eboiv, Mode::Cbc { essiv: Some(e), .. }) = (self.iv, &self.mode) {
             e.encrypt(&mut iv);
         }
         iv
@@ -166,7 +170,7 @@ impl SectorCipher {
             Mode::Xts(Xts::A256(x)) => x.decrypt_sector(buf, iv),
             Mode::Cbc { aes, .. } => {
                 let mut prev = iv;
-                for block in buf.chunks_exact_mut(16) {
+                for block in buf.as_chunks_mut::<16>().0 {
                     let mut ct = [0u8; 16];
                     ct.copy_from_slice(block);
                     aes.decrypt(block);
@@ -186,7 +190,7 @@ impl SectorCipher {
             Mode::Xts(Xts::A256(x)) => x.encrypt_sector(buf, iv),
             Mode::Cbc { aes, .. } => {
                 let mut prev = iv;
-                for block in buf.chunks_exact_mut(16) {
+                for block in buf.as_chunks_mut::<16>().0 {
                     block.iter_mut().zip(prev).for_each(|(b, p)| *b ^= p);
                     aes.encrypt(block);
                     prev.copy_from_slice(block);

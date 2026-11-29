@@ -20,7 +20,14 @@ pub fn encrypt_plan(
     let writes = ordered
         .into_iter()
         .zip(cipher)
-        .map(|(w, (offset, data))| BlockWrite { offset, data, phase: w.phase, label: w.label.clone() })
+        .flat_map(|(w, parts)| {
+            parts.into_iter().map(move |(offset, data)| BlockWrite {
+                offset,
+                data,
+                phase: w.phase,
+                label: w.label.clone(),
+            })
+        })
         .collect();
     Ok(RebuildPlan {
         writes,

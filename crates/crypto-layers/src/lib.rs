@@ -5,6 +5,7 @@
 //! Las claves solo viven en memoria ([`Secret`] se borra al soltarse) y nunca
 //! se registran ni se guardan.
 
+pub mod aesccm;
 pub mod bitlocker;
 pub mod cipher;
 pub mod corestorage;
@@ -13,7 +14,7 @@ pub mod kdf;
 pub mod luks;
 
 use blocksmith_io::BlockDevice;
-pub use device::{DecryptingDevice, UnlockedLayer};
+pub use device::{DecryptingDevice, Extent, UnlockedLayer};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 

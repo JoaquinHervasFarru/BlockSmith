@@ -16,8 +16,11 @@ fn has_cryptsetup() -> bool {
     Command::new("cryptsetup").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
+/// Ejecuta cryptsetup sin sus archivos de bloqueo: son archivos de prueba y en la CI
+/// no se ejecuta como root (sin `--disable-locks`, el cifrado en frío no puede crear
+/// el bloqueo en /run/cryptsetup y falla).
 fn cryptsetup(args: &[&str]) {
-    let o = Command::new("cryptsetup").args(args).output().unwrap();
+    let o = Command::new("cryptsetup").arg("--disable-locks").args(args).output().unwrap();
     assert!(
         o.status.success(),
         "cryptsetup {args:?}: {}{}",

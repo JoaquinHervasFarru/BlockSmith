@@ -37,3 +37,16 @@ unsafe_op_in_unsafe_fn = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Las funciones de derivación de claves (PBKDF2, Argon2, el estiramiento de BitLocker
+# con un millón de SHA-256) son muy lentas sin optimizar: también en desarrollo y tests.
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

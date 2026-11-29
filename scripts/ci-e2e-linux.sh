@@ -99,7 +99,7 @@ if command -v cryptsetup >/dev/null; then
   cp "$FIX/dañado-folder-and-thread-lost.img" "$WORK/cifrado.img"
   truncate -s +4M "$WORK/cifrado.img"
   printf '%s' "clave e2e" >"$WORK/pass"
-  cryptsetup reencrypt --batch-mode --encrypt --type luks2 --reduce-device-size 4M \
+  cryptsetup reencrypt --disable-locks --batch-mode --encrypt --type luks2 --reduce-device-size 4M \
     --luks2-metadata-size 16k --luks2-keyslots-size 1m --sector-size 4096 \
     --pbkdf argon2id --pbkdf-memory 32768 --pbkdf-force-iterations 4 --key-file "$WORK/pass" "$WORK/cifrado.img"
   run_real real_crypto -- "$APP" "$WORK/cifrado.img" "clave e2e" "$OUT/real_crypto"

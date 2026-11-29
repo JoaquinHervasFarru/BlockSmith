@@ -367,7 +367,16 @@ fn luks_image(e: &Env, name: &str, damage: Option<Damage>) -> PathBuf {
     let pass = e.dir.path().join("pass");
     std::fs::write(&pass, LUKS_PASS).unwrap();
     let o = std::process::Command::new("cryptsetup")
-        .args(["reencrypt", "--batch-mode", "--encrypt", "--type", "luks2", "--reduce-device-size", "4M"])
+        .args([
+            "reencrypt",
+            "--disable-locks",
+            "--batch-mode",
+            "--encrypt",
+            "--type",
+            "luks2",
+            "--reduce-device-size",
+            "4M",
+        ])
         .args(["--luks2-metadata-size", "16k", "--luks2-keyslots-size", "1m", "--sector-size", "4096"])
         .args(["--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", "--key-file"])
         .arg(&pass)

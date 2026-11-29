@@ -9,8 +9,6 @@
 //! El desbloqueo deriva una clave del secreto (PBKDF2 o Argon2), descifra el material
 //! del keyslot, lo reúne con AF-merge y lo comprueba contra el digest de la cabecera.
 
-use std::sync::Arc;
-
 use base64::Engine;
 use blocksmith_io::endian::{be_u16, be_u32, be_u64};
 use blocksmith_io::BlockDevice;
@@ -479,7 +477,7 @@ impl Header {
         // Como dm-crypt con LUKS2, el IV cuenta sectores de 512 bytes aunque el sector
         // de cifrado sea mayor (comprobado contra volúmenes cifrados por cryptsetup).
         let cipher = SectorCipher::new(&seg.cipher, &key, seg.sector_size, false, seg.iv_tweak)?;
-        Ok(UnlockedLayer { scheme: self.scheme(), data_offset: seg.offset, data_len: len, cipher: Arc::new(cipher) })
+        Ok(UnlockedLayer::contiguous(self.scheme(), seg.offset, len, cipher))
     }
 
     fn volume_key(&self, dev: &dyn BlockDevice, secret: &Secret) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
