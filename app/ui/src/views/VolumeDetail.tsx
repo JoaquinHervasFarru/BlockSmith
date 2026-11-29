@@ -80,8 +80,9 @@ export function VolumeDetail() {
             <dl className="kv">
               <div><dt>Estado</dt><dd>{enc.unlocked ? <><LockOpen aria-hidden className="inline-icon" /> Desbloqueado en esta sesión</> : "Bloqueado"}</dd></div>
               <div><dt>Cifrado</dt><dd className="mono">{enc.cipher ?? "—"}</dd></div>
-              <div><dt>Keyslots activos</dt><dd>{enc.keyslots}</dd></div>
-              <div><dt>Datos desde</dt><dd>{formatBytes(enc.dataOffset)}</dd></div>
+              <div><dt>{enc.scheme === "bitlocker" ? "Protectores" : "Keyslots activos"}</dt><dd>{enc.keyslots}</dd></div>
+              {enc.scheme !== "bitlocker" && <div><dt>Datos desde</dt><dd>{formatBytes(enc.dataOffset)}</dd></div>}
+              {enc.label && <div><dt>Descripción</dt><dd>{enc.label}</dd></div>}
               {enc.uuid && <div><dt>UUID</dt><dd className="mono">{enc.uuid}</dd></div>}
             </dl>
             <div className="stack">

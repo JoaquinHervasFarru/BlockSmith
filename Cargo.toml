@@ -50,3 +50,5 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+[profile.dev.package.blocksmith-crypto-layers]
+opt-level = 3

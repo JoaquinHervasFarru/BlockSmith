@@ -38,6 +38,9 @@ pub enum ProtectorKind {
     Password,
     Recovery,
     Keyfile,
+    /// Cifrado suspendido: la clave está en claro en la cabecera.
+    #[serde(rename = "clearkey")]
+    ClearKey,
 }
 
 /// Estado de una copia de la cabecera de cifrado.
@@ -104,13 +107,15 @@ pub enum CryptoError {
 /// Capa de cifrado detectada al principio de un dispositivo.
 #[derive(Debug, Clone)]
 pub enum Layer {
-    Luks(luks::Header),
+    Luks(Box<luks::Header>),
+    Bitlocker(Box<bitlocker::Header>),
 }
 
 impl Layer {
     pub fn info(&self) -> EncryptionInfo {
         match self {
             Self::Luks(h) => h.info(),
+            Self::Bitlocker(h) => h.info(),
         }
     }
 
@@ -118,6 +123,7 @@ impl Layer {
     pub fn unlock(&self, dev: &dyn BlockDevice, secret: &Secret) -> Result<UnlockedLayer, CryptoError> {
         match self {
             Self::Luks(h) => h.unlock(dev, secret),
+            Self::Bitlocker(h) => h.unlock(dev, secret),
         }
     }
 
@@ -126,13 +132,17 @@ impl Layer {
     pub fn repair_writes(&self) -> Option<Vec<(u64, Vec<u8>)>> {
         match self {
             Self::Luks(h) => h.repair_writes(),
+            Self::Bitlocker(h) => h.repair_writes(),
         }
     }
 }
 
 /// Busca una capa de cifrado conocida en el dispositivo (normalmente una partición).
 pub fn detect(dev: &dyn BlockDevice) -> Result<Option<Layer>, CryptoError> {
-    Ok(luks::probe(dev)?.map(Layer::Luks))
+    if let Some(h) = luks::probe(dev)? {
+        return Ok(Some(Layer::Luks(Box::new(h))));
+    }
+    Ok(bitlocker::probe(dev)?.map(|h| Layer::Bitlocker(Box::new(h))))
 }
 
 #[cfg(test)]

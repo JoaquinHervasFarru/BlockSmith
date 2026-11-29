@@ -1,8 +1,9 @@
-import { Eye, EyeOff, FileKey, KeyRound, LockOpen } from "lucide-react";
+import { Eye, EyeOff, FileKey, KeyRound, LifeBuoy, LockOpen } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { backend } from "../api";
-import { MOCK_PASSWORD } from "../api/mock";
+import { MOCK_PASSWORD, MOCK_RECOVERY } from "../api/mock";
 import { schemeLabel } from "../lib/labels";
+import { formatRecoveryKey, recoveryKeyError } from "../lib/recovery";
 import { errorText } from "../lib/useAsync";
 import type { EncryptionLayerDto, VolumeDto } from "../types/api";
 
@@ -17,7 +18,10 @@ export function UnlockDialog({ volumeId, layer, onUnlocked, onCancel }: {
   onUnlocked: (v: VolumeDto) => void;
   onCancel: () => void;
 }) {
-  const [mode, setMode] = useState<"password" | "keyfile">("password");
+  const bitlocker = layer.scheme === "bitlocker";
+  const suspended = layer.protectors.includes("clearkey");
+  const [mode, setMode] = useState<"password" | "keyfile" | "recovery">(bitlocker && !layer.protectors.includes("password") ? "recovery" : "password");
+  const [recovery, setRecovery] = useState("");
   const [password, setPassword] = useState("");
   const [show, setShow] = useState(false);
   const [keyFile, setKeyFile] = useState<string | null>(null);
@@ -34,18 +38,24 @@ export function UnlockDialog({ volumeId, layer, onUnlocked, onCancel }: {
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel, busy]);
 
-  const ready = mode === "password" ? password.length > 0 : keyFile !== null;
+  const recoveryError = recoveryKeyError(recovery);
+  const ready = suspended || (mode === "password" ? password.length > 0 : mode === "recovery" ? recoveryError === null : keyFile !== null);
   const submit = async () => {
     if (!ready || busy) return;
     setBusy(true);
     setError(null);
     try {
-      const v = await backend.unlockVolume(volumeId, mode === "password" ? { password } : { keyFile: keyFile! });
+      const v = await backend.unlockVolume(
+        volumeId,
+        suspended ? { password: "" } : mode === "keyfile" ? { keyFile: keyFile! } : { password: mode === "recovery" ? recovery : password },
+      );
       setPassword("");
+      setRecovery("");
       onUnlocked(v);
     } catch (e) {
       // Tras un intento fallido se vacía el campo, como en los diálogos del sistema.
       setPassword("");
+      setRecovery("");
       setError(errorText(e));
       setBusy(false);
       setTimeout(() => inputRef.current?.focus(), 0);
@@ -69,15 +79,36 @@ export function UnlockDialog({ volumeId, layer, onUnlocked, onCancel }: {
         <p className="muted">
           La clave solo se guarda en la memoria de BlockSmith mientras esté abierto. No se escribe en el disco ni en el historial.
         </p>
-        <div className="segmented" role="group" aria-label="Tipo de secreto">
-          <button type="button" aria-pressed={mode === "password"} onClick={() => setMode("password")}>
-            <KeyRound aria-hidden /> Contraseña
-          </button>
-          <button type="button" aria-pressed={mode === "keyfile"} onClick={() => setMode("keyfile")}>
-            <FileKey aria-hidden /> Archivo de clave
-          </button>
-        </div>
-        {mode === "password" ? (
+        {suspended && (
+          <p className="callout callout--warn">El cifrado de este volumen está suspendido: su clave está en claro en la cabecera y no hace falta ningún secreto.</p>
+        )}
+        {!suspended && (
+          <div className="segmented" role="group" aria-label="Tipo de secreto">
+            <button type="button" aria-pressed={mode === "password"} onClick={() => setMode("password")}>
+              <KeyRound aria-hidden /> Contraseña
+            </button>
+            {bitlocker && (
+              <button type="button" aria-pressed={mode === "recovery"} onClick={() => setMode("recovery")}>
+                <LifeBuoy aria-hidden /> Clave de recuperación
+              </button>
+            )}
+            <button type="button" aria-pressed={mode === "keyfile"} onClick={() => setMode("keyfile")}>
+              <FileKey aria-hidden /> {bitlocker ? "Archivo .BEK" : "Archivo de clave"}
+            </button>
+          </div>
+        )}
+        {suspended ? null : mode === "recovery" ? (
+          <label className="field">
+            <span>Clave de recuperación (48 dígitos)</span>
+            <input ref={inputRef} className="input mono" value={recovery} autoComplete="off" spellCheck={false} inputMode="numeric"
+              placeholder="000000-000000-000000-000000-000000-000000-000000-000000" aria-label="Clave de recuperación"
+              onChange={(e) => setRecovery(formatRecoveryKey(e.target.value))} disabled={busy} />
+            {recoveryError !== null && recoveryError >= 0 && (
+              <span className="field__error" role="alert">El grupo {recoveryError + 1} no es válido: revisa esos 6 dígitos.</span>
+            )}
+            <span className="subtle">Windows la muestra al activar BitLocker; también puede estar en la cuenta Microsoft del propietario.</span>
+          </label>
+        ) : mode === "password" ? (
           <label className="field">
             <span>Contraseña o frase de paso</span>
             <div className="row">
@@ -97,7 +128,9 @@ export function UnlockDialog({ volumeId, layer, onUnlocked, onCancel }: {
           </div>
         )}
         {backend.simulated && (
-          <p className="subtle">Modo demostración: la contraseña es «{MOCK_PASSWORD}» y vale cualquier archivo terminado en .key.</p>
+          <p className="subtle">
+            Modo demostración: la contraseña es «{MOCK_PASSWORD}»{bitlocker ? <>, la clave de recuperación <span className="mono">{MOCK_RECOVERY}</span></> : null} y vale cualquier archivo terminado en .key o .BEK.
+          </p>
         )}
         {error && <p className="field__error" role="alert">{error}</p>}
         <div className="row confirm__actions">

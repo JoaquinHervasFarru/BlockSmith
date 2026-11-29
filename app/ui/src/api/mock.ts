@@ -19,6 +19,7 @@ const HFS_CAPS = {
   scan: "yes", recover: "no", rebuild: "yes", writeInPlace: "yes",
   note: "La reconstrucción se puede exportar a una imagen nueva o aplicar en el propio origen, con copia de deshacer.",
 } as const;
+const NTFS_CAPS = { scan: "no", recover: "no", rebuild: "no", writeInPlace: "no", note: "El análisis de NTFS llegará en una fase posterior." } as const;
 const EXT4_CAPS = { scan: "no", recover: "no", rebuild: "no", writeInPlace: "no", note: "El análisis de ext4 llegará en una fase posterior." } as const;
 
 const PHASES: Record<JobKind, string[]> = {
@@ -120,10 +121,26 @@ function volume(id: number, sourceId: number, name: string, fsType: string, file
 
 /** Contraseña del disco cifrado de demostración. */
 export const MOCK_PASSWORD = "blocksmith";
+/** Clave de recuperación del volumen BitLocker de demostración. */
+export const MOCK_RECOVERY = "000011-000022-000033-000044-000055-000066-000077-000088";
 const LOCKED_CAPS = {
   scan: "no", recover: "no", rebuild: "no", writeInPlace: "no",
   note: "Volumen cifrado: desbloquéalo con su contraseña o su clave para ver qué contiene.",
 } as const;
+
+function bitlockerVolume(id: number, sourceId: number): VolumeDto {
+  const layer: EncryptionLayerDto = {
+    id, volumeId: id, scheme: "bitlocker", cipher: "AES-XTS 128, sectores de 512 B", headerOk: true, backupHeadersOk: true,
+    protectors: ["password", "recovery"], detectedAt: "2026-11-20T17:40:00Z", uuid: "9c1f0e44-2a7b-4d61-8f03-5b2e7a1c9d80",
+    label: "PORTATIL-ANA Datos 20/11/2026", keyslots: 2, dataOffset: 0,
+    copies: [1, 2, 3].map((n) => ({ label: `Metadatos FVE, copia ${n}`, offset: n * 34_603_008, ok: true, detail: null })),
+    unlocked: false, repairable: false, confirmName: `volumen ${id}`,
+  };
+  return {
+    ...encryptedVolume(id, sourceId),
+    partitionIndex: 1, offsetBytes: 1_048_576, lengthBytes: 63_999_000_000, encryption: layer,
+  };
+}
 
 function encryptedVolume(id: number, sourceId: number): VolumeDto {
   const layer: EncryptionLayerDto = {
@@ -165,6 +182,11 @@ const state: State = {
       id: 4, kind: "raw_image", path: "/home/usuario/imagenes/disco-externo-cifrado.img", sizeBytes: 1_000_204_886_016,
       label: "disco-externo-cifrado.img", addedAt: "2026-11-18T09:12:00Z", partitionScheme: "gpt", exists: true,
       volumes: [encryptedVolume(4, 4)],
+    },
+    {
+      id: 5, kind: "device", path: "/dev/sdc", sizeBytes: 64_000_000_000,
+      label: "Memoria USB (BitLocker To Go)", addedAt: "2026-11-20T17:40:00Z", partitionScheme: "mbr", exists: true,
+      volumes: [bitlockerVolume(5, 5)],
     },
   ],
   sessions: [
@@ -580,8 +602,16 @@ export const mockBackend: Backend = {
     await wait(700);
     const v = findVolume(volumeId);
     if (!v.encryption) throw new Error("este volumen no tiene una cabecera de cifrado reconocible");
-    const ok = "password" in secret ? secret.password === MOCK_PASSWORD : secret.keyFile.endsWith(".key");
+    const ok = "password" in secret
+      ? secret.password === MOCK_PASSWORD || (v.encryption.scheme === "bitlocker" && secret.password === MOCK_RECOVERY)
+      : /\.(key|bek)$/i.test(secret.keyFile);
     if (!ok) throw new Error("la contraseña o la clave no es correcta");
+    if (v.encryption.scheme === "bitlocker") {
+      Object.assign(v, { fsType: "ntfs", name: "Datos", capabilities: { ...NTFS_CAPS } });
+      v.encryption.unlocked = true;
+      v.encryption.confirmName = "Datos";
+      return clone(v);
+    }
     Object.assign(v, {
       fsType: "hfsplus", name: "Disco externo", fileCount: 318_204, folderCount: 21_877, blockSize: 4096,
       totalBlocks: 244_137_984, freeBlocks: 88_120_311, journaled: true, journalState: "clean",

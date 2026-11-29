@@ -169,6 +169,23 @@ const BASE = process.env.BLOCKSMITH_URL || 'http://localhost:1420';
   if (await p.getByText('Dañada', { exact: true }).count()) throw new Error('tras reparar no debe quedar ninguna copia dañada');
   await step('27-cabecera-reparada');
 
+  // BitLocker: la clave de recuperación se valida grupo a grupo antes de enviarla.
+  await p.goto(BASE + '/#/volumen/5');
+  await p.getByText('Cifrado · BitLocker').waitFor();
+  await p.getByRole('button', { name: /Desbloquear…/ }).click();
+  await p.getByRole('button', { name: /Clave de recuperación/ }).click();
+  const rk = p.getByLabel('Clave de recuperación', { exact: true });
+  await rk.fill('000011000022000034');
+  await p.getByText('El grupo 3 no es válido').waitFor();
+  if (await p.getByRole('button', { name: /^Desbloquear$/ }).isEnabled()) throw new Error('una clave mal tecleada no debe enviarse');
+  await step('28-bitlocker-clave-mal-tecleada');
+  await rk.fill('000011000022000033000044000055000066000077000088');
+  if ((await rk.inputValue()) !== '000011-000022-000033-000044-000055-000066-000077-000088') throw new Error('debe insertar los guiones');
+  await p.getByRole('button', { name: /^Desbloquear$/ }).click();
+  await p.getByRole('heading', { name: 'Datos' }).waitFor();
+  await p.getByText('Desbloqueado en esta sesión').waitFor();
+  await step('29-bitlocker-desbloqueado');
+
   console.log(errors.length ? 'ERRORES:\n' + errors.join('\n') : 'SIN ERRORES DE CONSOLA');
   await b.close();
 })().catch(e => { console.error('FALLO:', e.message); process.exit(1); });

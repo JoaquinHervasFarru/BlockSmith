@@ -107,4 +107,11 @@ else
   echo "cryptsetup no está instalado: se omite real_crypto"
 fi
 
+# Interoperabilidad de los datos cifrados con el kernel (si hay sudo y device-mapper).
+"$ROOT/scripts/ci-crypto-dm.sh" "$WORK/dm"
+# Pruebas de interoperabilidad con cryptsetup (en el resto de la CI puede no estar).
+if command -v cryptsetup >/dev/null; then
+  (cd "$ROOT" && cargo test -q --locked -p blocksmith-crypto-layers --tests)
+fi
+
 echo "Todas las pruebas de extremo a extremo pasan. Capturas en $OUT"

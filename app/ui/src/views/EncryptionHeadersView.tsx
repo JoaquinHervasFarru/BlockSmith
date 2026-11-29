@@ -60,6 +60,7 @@ function LayerCard({ layer: l, onChanged }: { layer: EncryptionLayerDto; onChang
   const [error, setError] = useState<string | null>(null);
   const damaged = l.copies.some((c) => !c.ok);
   const allLost = l.copies.every((c) => !c.ok);
+  const isBitlocker = l.scheme === "bitlocker";
 
   const saveBackup = async () => {
     setError(null);
@@ -106,7 +107,7 @@ function LayerCard({ layer: l, onChanged }: { layer: EncryptionLayerDto; onChang
           <div><dt>Esquema</dt><dd>{schemeLabel[l.scheme]}</dd></div>
           <div><dt>Cifrado</dt><dd className="mono">{l.cipher ?? "—"}</dd></div>
           {l.uuid && <div><dt>UUID</dt><dd className="mono">{l.uuid}</dd></div>}
-          <div><dt>Keyslots activos</dt><dd>{l.keyslots}</dd></div>
+          <div><dt>{l.scheme === "bitlocker" ? "Protectores" : "Keyslots activos"}</dt><dd>{l.keyslots}</dd></div>
         </dl>
         <div className="header-copies" aria-label="Copias de la cabecera">
           {l.copies.map((c) => (
@@ -126,14 +127,21 @@ function LayerCard({ layer: l, onChanged }: { layer: EncryptionLayerDto; onChang
         {allLost && (
           <p className="callout callout--warn">No queda ninguna copia válida en el disco. Solo se puede recuperar con una copia de seguridad de la cabecera.</p>
         )}
+        {isBitlocker && (
+          <p className="subtle">BitLocker guarda tres copias de sus metadatos repartidas por el disco. Lo que de verdad protege el acceso es conservar la clave de recuperación de 48 dígitos.</p>
+        )}
         <div className="row row--wrap">
-          <button className="btn btn--secondary" onClick={saveBackup} disabled={allLost}><Save aria-hidden /> Guardar copia de seguridad…</button>
+          {!isBitlocker && (
+            <button className="btn btn--secondary" onClick={saveBackup} disabled={allLost}><Save aria-hidden /> Guardar copia de seguridad…</button>
+          )}
           {l.repairable && (
             <button className="btn btn--write" onClick={() => { setMode({ backup: null }); setConfirm(""); }}>
               <Wrench aria-hidden /> Reparar con la otra copia
             </button>
           )}
-          <button className="btn btn--secondary" onClick={chooseBackup}><FileUp aria-hidden /> Restaurar desde copia de seguridad…</button>
+          {!isBitlocker && (
+            <button className="btn btn--secondary" onClick={chooseBackup}><FileUp aria-hidden /> Restaurar desde copia de seguridad…</button>
+          )}
         </div>
         {mode && (
           <div className="card card--inset stack">

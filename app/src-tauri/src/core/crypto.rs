@@ -280,6 +280,11 @@ impl Core {
             .ok_or_else(|| CoreError::Invalid("no hay cabecera de cifrado".into()))?;
         let end = match &layer {
             Layer::Luks(h) => h.metadata_end.min(h.segment.offset).min(part.len()),
+            Layer::Bitlocker(_) => {
+                return Err(CoreError::Invalid(
+                    "BitLocker guarda tres copias de sus metadatos repartidas por el disco: lo importante es conservar la clave de recuperación de 48 dígitos".into(),
+                ))
+            }
         };
         let bytes = part.read_vec(0, end as usize)?;
         std::fs::write(out, &bytes)?;

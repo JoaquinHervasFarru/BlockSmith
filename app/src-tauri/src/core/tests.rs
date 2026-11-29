@@ -516,3 +516,40 @@ fn encrypted_repair_through_helper_is_verified_by_the_app() {
     assert!(res.verified, "{:?}", res.remaining_findings);
     assert_eq!(e.core.transactions().unwrap()[0].status, "verified");
 }
+
+#[test]
+fn bitlocker_volume_unlock_and_metadata_repair() {
+    use blocksmith_crypto_layers::bitlocker::fixtures;
+    const RP: &str = "000011-000022-000033-000044-000055-000066-000077-000088";
+    let e = env();
+    // Volumen en claro con un sector de arranque NTFS (el contenido de BitLocker habitual).
+    let mut plain: Vec<u8> = (0..8usize << 20).map(|i| (i % 251) as u8).collect();
+    plain[3..11].copy_from_slice(b"NTFS    ");
+    let b = fixtures::build(&plain, &fixtures::Options { recovery_password: Some(RP), ..Default::default() });
+    let path = e.dir.path().join("bitlocker.img");
+    std::fs::write(&path, &b.image).unwrap();
+
+    let vol = e.core.open_image(&path).unwrap().volumes.remove(0);
+    assert_eq!((vol.fs_type.as_str(), vol.encrypted), ("unknown", true));
+    let layer = vol.encryption.unwrap();
+    assert_eq!(layer.scheme, "bitlocker");
+    assert!(layer.protectors.contains(&"recovery".to_string()), "{:?}", layer.protectors);
+    assert_eq!(layer.copies.len(), 3);
+
+    let err = e.core.unlock_volume(vol.id, secret("000011-000022-000033-000044-000055-000066-000077-000099"));
+    assert!(err.unwrap_err().to_string().contains("no es correcta"));
+    let v = e.core.unlock_volume(vol.id, secret(RP)).unwrap();
+    assert_eq!(v.fs_type, "ntfs", "dentro hay NTFS");
+    assert!(e.core.backup_encryption_header(vol.id, &e.dir.path().join("x.bak")).is_err());
+
+    // Copia 2 de los metadatos dañada: se repara a partir de las buenas.
+    let mut img = std::fs::read(&path).unwrap();
+    let o = b.metadata_offsets[1] as usize;
+    img[o + 300..o + 400].fill(0x13);
+    std::fs::write(&path, &img).unwrap();
+    let l = e.core.encryption_layers().unwrap().remove(0);
+    assert!(!l.backup_headers_ok && l.repairable, "{:?}", l.copies);
+    let r = e.core.repair_encryption_header(vol.id, None, &l.confirm_name, &mut NullProgress).unwrap();
+    assert!(r.layer.copies.iter().all(|c| c.ok), "{:?}", r.layer.copies);
+    assert!(std::fs::read(&path).unwrap() == b.image);
+}

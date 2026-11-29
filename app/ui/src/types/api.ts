@@ -64,7 +64,7 @@ export interface EncryptionLayerDto {
   cipher: string | null;
   headerOk: boolean;
   backupHeadersOk: boolean;
-  protectors: ("tpm" | "password" | "recovery" | "keyfile")[];
+  protectors: ("tpm" | "password" | "recovery" | "keyfile" | "clearkey")[];
   detectedAt: string;
   uuid: string | null;
   label: string | null;
