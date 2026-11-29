@@ -1,16 +1,18 @@
 //! blocksmith-cli: herramienta de desarrollo y diagnóstico del motor.
 
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{bail, Context};
+use blocksmith_crypto_layers::{detect as detect_encryption, CryptoError, Layer, Secret, UnlockedLayer};
 use blocksmith_fs_core::{Progress, Severity};
 use blocksmith_fs_hfsplus::rebuild::plan_rebuild;
 use blocksmith_fs_hfsplus::{scan_volume, Volume};
 use blocksmith_io::{open_image, BlockDevice, Slice};
 use blocksmith_partition::{detect, Hint, Scheme};
 use blocksmith_rebuilder::summary::change_label;
-use blocksmith_rebuilder::{export_image, summarize};
+use blocksmith_rebuilder::{encrypt_plan, export_image, summarize};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -36,6 +38,9 @@ enum Cmd {
         /// Muestra también el árbol de carpetas reconstruido a partir del catálogo.
         #[arg(long)]
         tree: bool,
+        /// Archivo con la contraseña o la clave de un volumen cifrado («-» = entrada estándar).
+        #[arg(long)]
+        key_file: Option<PathBuf>,
     },
     /// Reconstruye el directorio y lo exporta a una imagen NUEVA (el origen no se modifica).
     Rebuild {
@@ -51,11 +56,47 @@ enum Cmd {
         /// Muestra todos los cambios (por defecto, los 40 primeros).
         #[arg(long)]
         all: bool,
+        /// Archivo con la contraseña o la clave de un volumen cifrado («-» = entrada estándar).
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+        /// Exporta el volumen descifrado, sin cifrado. Por defecto, un volumen cifrado se
+        /// exporta cifrado con su misma cabecera.
+        #[arg(long)]
+        plain_output: bool,
     },
 }
 
-/// Busca el primer volumen HFS+/HFSX (o el de la partición pedida).
-fn choose_volume(dev: &dyn BlockDevice, partition: Option<u32>) -> anyhow::Result<(u64, u64, String)> {
+/// Volumen elegido: rango dentro del dispositivo y, si está cifrado, su capa desbloqueada.
+struct Target {
+    start: u64,
+    len: u64,
+    label: String,
+    layer: Option<(Layer, UnlockedLayer)>,
+}
+
+/// Lee el secreto de un archivo, o de la entrada estándar con «-» (sin el salto de línea final).
+fn read_secret(path: &Path) -> anyhow::Result<Secret> {
+    if path == Path::new("-") {
+        let mut buf = Vec::new();
+        std::io::stdin().read_to_end(&mut buf)?;
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+        }
+        return Ok(Secret::new(buf));
+    }
+    Ok(Secret::new(std::fs::read(path).with_context(|| format!("no se pudo leer {}", path.display()))?))
+}
+
+fn unlock(layer: &Layer, dev: &dyn BlockDevice, secret: &Secret, label: &str) -> anyhow::Result<UnlockedLayer> {
+    layer.unlock(dev, secret).map_err(|e| match e {
+        CryptoError::WrongSecret => anyhow::anyhow!("{label}: la contraseña o la clave no es correcta"),
+        other => anyhow::anyhow!("{label}: {other}"),
+    })
+}
+
+/// Busca el primer volumen HFS+/HFSX (o el de la partición pedida), descifrándolo si
+/// está cifrado y se ha dado la clave.
+fn choose_volume(dev: &dyn BlockDevice, partition: Option<u32>, secret: Option<&Secret>) -> anyhow::Result<Target> {
     let (_, vols, _) = candidate_volumes(dev)?;
     for (idx, start, len, label) in vols {
         if partition.is_some_and(|p| p != idx) {
@@ -63,10 +104,33 @@ fn choose_volume(dev: &dyn BlockDevice, partition: Option<u32>) -> anyhow::Resul
         }
         let slice = Slice::new(dev, start, len)?;
         if Volume::open(&slice)?.is_some() {
-            return Ok((start, len, label));
+            return Ok(Target { start, len, label, layer: None });
+        }
+        if let Some(layer) = detect_encryption(&slice)? {
+            let scheme = scheme_name(&layer);
+            let Some(secret) = secret else {
+                bail!("{label} está cifrado con {scheme}: indica la contraseña o la clave con --key-file")
+            };
+            let unlocked = unlock(&layer, &slice, secret, &label)?;
+            if Volume::open(&unlocked.device(&slice))?.is_none() {
+                bail!("{label} se ha descifrado, pero no contiene un volumen HFS+/HFSX");
+            }
+            return Ok(Target { start, len, label: format!("{label} ({scheme})"), layer: Some((layer, unlocked)) });
         }
     }
     bail!("no se encontró ningún volumen HFS+/HFSX")
+}
+
+fn scheme_name(layer: &Layer) -> String {
+    serde_json::to_value(layer.info().scheme).ok().and_then(|v| v.as_str().map(str::to_uppercase)).unwrap_or_default()
+}
+
+/// Vista legible del volumen: la propia partición o su versión descifrada.
+fn plain_view<'a>(slice: &'a Slice<'a>, t: &Target) -> Box<dyn BlockDevice + 'a> {
+    match &t.layer {
+        Some((_, u)) => Box::new(u.device(slice)),
+        None => Box::new(slice),
+    }
 }
 
 struct CliProgress {
@@ -131,6 +195,21 @@ fn main() -> anyhow::Result<()> {
             }
             for (_, start, len, label) in vols {
                 let slice = Slice::new(dev.as_ref(), start, len)?;
+                if let Some(layer) = detect_encryption(&slice)? {
+                    let i = layer.info();
+                    println!("    - {label}: {} → cifrado {} · {}", human(len), scheme_name(&layer), i.cipher);
+                    println!("        {} keyslots · datos desde el byte {}", i.keyslots, i.data_offset);
+                    for c in &i.copies {
+                        println!(
+                            "        {} {} (offset {}){}",
+                            if c.ok { "✓" } else { "✗" },
+                            c.label,
+                            c.offset,
+                            c.detail.as_deref().map(|d| format!(": {d}")).unwrap_or_default()
+                        );
+                    }
+                    continue;
+                }
                 let fs = match Volume::open(&slice)? {
                     Some(v) => format!(
                         "{}{} · bloques de {} B · {} bloques · {}",
@@ -145,11 +224,14 @@ fn main() -> anyhow::Result<()> {
                 println!("    - {label}: {} → {fs}", human(len));
             }
         }
-        Cmd::Scan { path, partition, json, tree } => {
+        Cmd::Scan { path, partition, json, tree, key_file } => {
             let dev = open_image(&path).with_context(|| format!("no se pudo abrir {}", path.display()))?;
-            let (start, len, label) = choose_volume(dev.as_ref(), partition)?;
-            let slice = Slice::new(dev.as_ref(), start, len)?;
-            let vol = Volume::open(&slice)?.expect("comprobado arriba");
+            let secret = key_file.as_deref().map(read_secret).transpose()?;
+            let t = choose_volume(dev.as_ref(), partition, secret.as_ref())?;
+            let label = t.label.clone();
+            let slice = Slice::new(dev.as_ref(), t.start, t.len)?;
+            let plain = plain_view(&slice, &t);
+            let vol = Volume::open(plain.as_ref())?.expect("comprobado arriba");
             if !json {
                 eprintln!("Escaneando {label} (solo lectura)…");
             }
@@ -192,14 +274,17 @@ fn main() -> anyhow::Result<()> {
                 print_tree(&scan.catalog, 2, 0);
             }
         }
-        Cmd::Rebuild { path, out, partition, dry_run, all } => {
+        Cmd::Rebuild { path, out, partition, dry_run, all, key_file, plain_output } => {
             if out.is_none() && !dry_run {
                 bail!("indica --out <archivo nuevo> o usa --dry-run");
             }
             let dev = open_image(&path).with_context(|| format!("no se pudo abrir {}", path.display()))?;
-            let (start, len, label) = choose_volume(dev.as_ref(), partition)?;
+            let secret = key_file.as_deref().map(read_secret).transpose()?;
+            let t = choose_volume(dev.as_ref(), partition, secret.as_ref())?;
+            let (start, len, label) = (t.start, t.len, t.label.clone());
             let slice = Slice::new(dev.as_ref(), start, len)?;
-            let vol = Volume::open(&slice)?.expect("comprobado");
+            let plain = plain_view(&slice, &t);
+            let vol = Volume::open(plain.as_ref())?.expect("comprobado");
             eprintln!("Reconstruyendo {label} (el origen no se modifica)…");
             let mut progress = CliProgress { quiet: false };
             let scan = scan_volume(&vol, &mut progress)?;
@@ -243,7 +328,16 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             let out = out.expect("comprobado arriba");
-            let report = export_image(dev.as_ref(), start, len, &plan, &out, &mut progress)?;
+            let report = match &t.layer {
+                // Cifrado (por defecto): copia completa con la misma cabecera y el texto cifrado nuevo.
+                Some((_, u)) if !plain_output => {
+                    let cplan = encrypt_plan(&plan, u, &slice)?;
+                    export_image(dev.as_ref(), start, len, &cplan, &out, &mut progress)?
+                }
+                // En claro, solo si se pide: el volumen descifrado, sin particiones ni cabecera.
+                Some(_) => export_image(plain.as_ref(), 0, plain.len(), &plan, &out, &mut progress)?,
+                None => export_image(dev.as_ref(), start, len, &plan, &out, &mut progress)?,
+            };
             println!(
                 "\nImagen reparada: {} ({} de datos copiados, {} escrituras, {})",
                 out.display(),
@@ -252,10 +346,19 @@ fn main() -> anyhow::Result<()> {
                 human(report.bytes_written)
             );
 
-            // Verificación independiente de la imagen nueva.
+            // Verificación independiente de la imagen nueva (descifrándola si está cifrada).
             let fixed = open_image(&out)?;
-            let fslice = Slice::new(fixed.as_ref(), start, len)?;
-            let fvol = Volume::open(&fslice)?.context("la imagen nueva no contiene un volumen HFS+")?;
+            let (fstart, flen) = if t.layer.is_some() && plain_output { (0, fixed.len()) } else { (start, len) };
+            let fslice = Slice::new(fixed.as_ref(), fstart, flen)?;
+            let fplain: Box<dyn BlockDevice + '_> = match (&t.layer, &secret) {
+                (Some(_), Some(secret)) if !plain_output => {
+                    let layer =
+                        detect_encryption(&fslice)?.context("la imagen nueva ya no tiene la cabecera de cifrado")?;
+                    Box::new(unlock(&layer, &fslice, secret, "imagen nueva")?.device(&fslice))
+                }
+                _ => Box::new(&fslice),
+            };
+            let fvol = Volume::open(fplain.as_ref())?.context("la imagen nueva no contiene un volumen HFS+")?;
             let verify = scan_volume(&fvol, &mut CliProgress { quiet: true })?;
             let remaining: Vec<_> =
                 verify.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();

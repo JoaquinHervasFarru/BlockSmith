@@ -13,6 +13,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+blocksmith-crypto-layers = { version = "0.1.0", path = "../crypto-layers" }
 blocksmith-fs-core = { version = "0.1.0", path = "../fs-core" }
 blocksmith-io = { version = "0.1.0", path = "../io" }
 rmp-serde = "1.3.0"

@@ -455,6 +455,7 @@ name = "blocksmith-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blocksmith-crypto-layers",
  "blocksmith-fs-core",
  "blocksmith-fs-hfsplus",
  "blocksmith-io",
@@ -607,6 +608,7 @@ dependencies = [
 name = "blocksmith-rebuilder"
 version = "0.1.0"
 dependencies = [
+ "blocksmith-crypto-layers",
  "blocksmith-fs-core",
  "blocksmith-io",
  "rmp-serde",
