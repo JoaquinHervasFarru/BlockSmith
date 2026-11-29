@@ -11,6 +11,14 @@ use std::time::{Duration, Instant};
 use blocksmith_crypto_layers::{detect, Layer, Secret};
 use blocksmith_io::{BlockDevice, RawImage, Slice};
 
+/// Anotación visible en la ejecución de GitHub Actions. Se escribe directamente en la
+/// salida estándar para que no la capture el arnés de tests.
+fn notice(msg: &str) {
+    use std::io::Write;
+    let line = msg.replace('\n', " · ");
+    let _ = writeln!(std::io::stdout(), "::notice title=BitLocker creado por Windows::{line}");
+}
+
 fn run(cmd: &str, args: &[&str]) -> (bool, String) {
     match Command::new(cmd).args(args).output() {
         Ok(o) => {
@@ -43,7 +51,10 @@ fn bitlocker_volume_made_by_windows() {
     }
     let (ok, out) = run("manage-bde", &["-status"]);
     if !ok {
-        println!("BitLocker no está disponible en este Windows: se omite ({})", out.lines().next().unwrap_or(""));
+        notice(&format!(
+            "BitLocker no está disponible en este Windows: se omite ({})",
+            out.lines().next().unwrap_or("")
+        ));
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -57,7 +68,7 @@ fn bitlocker_volume_made_by_windows() {
         ),
     );
     if !Path::new(&format!("{letter}:\\")).exists() {
-        println!("no se pudo crear el disco virtual: se omite\n{created}");
+        notice(&format!("no se pudo crear el disco virtual: se omite. {}", created.lines().last().unwrap_or("")));
         return;
     }
     std::fs::write(format!("{letter}:\\hola.txt"), "Hola desde Windows").unwrap();
@@ -66,7 +77,10 @@ fn bitlocker_volume_made_by_windows() {
     let rp = match recovery_password(&out) {
         Some(rp) if ok => rp,
         _ => {
-            println!("manage-bde no pudo cifrar el volumen: se omite\n{out}");
+            notice(&format!(
+                "manage-bde no pudo cifrar el volumen: se omite. {}",
+                out.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("")
+            ));
             diskpart(dir.path(), &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
             return;
         }
@@ -100,4 +114,5 @@ fn bitlocker_volume_made_by_windows() {
     let boot = plain.read_vec(0, 512).unwrap();
     assert_eq!(&boot[3..11], b"NTFS    ", "el sector de arranque NTFS descifrado");
     assert_eq!(&boot[510..512], &[0x55, 0xaa]);
+    notice(&format!("volumen cifrado por manage-bde ({}) desbloqueado con su clave de recuperación; sector de arranque NTFS correcto", layer.info().cipher));
 }
