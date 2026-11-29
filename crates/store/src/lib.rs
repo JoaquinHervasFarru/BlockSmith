@@ -16,6 +16,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_health.sql"),
     include_str!("../migrations/0003_transactions.sql"),
+    include_str!("../migrations/0004_encryption.sql"),
 ];
 
 /// Identificador de la app (igual que en tauri.conf.json): define la carpeta de datos.
@@ -54,15 +55,26 @@ impl Database {
     }
 
     fn init(mut conn: Connection) -> rusqlite::Result<Self> {
-        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        // Procedimiento de SQLite para rehacer tablas: claves foráneas desactivadas
+        // durante la migración (si no, DROP TABLE borraría en cascada las filas que
+        // dependen de ella) y comprobadas antes de confirmar.
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
             let tx = conn.transaction()?;
             tx.execute_batch(sql)?;
+            let broken: i64 = tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+            if broken > 0 {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                    Some(format!("la migración {} deja {broken} referencias rotas", i + 1)),
+                ));
+            }
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
             tx.commit()?;
         }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -133,6 +145,36 @@ mod tests {
             INSERT INTO rebuilds (session_id, status, target, started_at) VALUES (1, 'planned', 'in_place', 't');
             INSERT INTO write_transactions (rebuild_id, device_path, status, undo_log_path, blocks_total, started_at, helper_version, mode)
               VALUES (1, '/x', 'rolled_back', '/u1', 3, 't', '0', 'in_process'), (1, '/x', 'finalized', '/u2', 3, 't', '0', 'helper');").unwrap();
+    }
+
+    /// Rehacer `volumes` (migración 0004) no borra en cascada lo que depende de él.
+    #[test]
+    fn upgrade_to_v4_keeps_dependent_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for sql in &MIGRATIONS[..3] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", 3).unwrap();
+        c.execute_batch(
+            "INSERT INTO sources (kind, path, size_bytes, added_at) VALUES ('raw_image', '/x', 1, 't');
+            INSERT INTO volumes (source_id, fs_type, name) VALUES (1, 'hfsplus', 'Datos');
+            INSERT INTO sessions (volume_id, status, started_at, app_version) VALUES (1, 'scanned', 't', '0');
+            INSERT INTO encryption_layers (volume_id, scheme, detected_at) VALUES (1, 'luks2', 't');",
+        )
+        .unwrap();
+        let db = Database::init(c).unwrap();
+        let c = db.conn();
+        let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM sessions"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM encryption_layers"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM volumes WHERE name = 'Datos'"), 1);
+        c.execute("INSERT INTO volumes (source_id, fs_type, encrypted) VALUES (1, 'unknown', 1)", []).unwrap();
+        assert_eq!(n("PRAGMA foreign_keys"), 1);
+        assert_eq!(n("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_volumes_source'"), 1);
+        // Las claves foráneas vuelven a estar activas: borrar el origen borra en cascada.
+        c.execute("DELETE FROM sources", []).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM sessions"), 0);
     }
 
     #[test]

@@ -87,7 +87,7 @@ fn open_scan_plan_export_report() {
 
     // La carpeta de destino no existe todavía: se crea al exportar.
     let out = e.dir.path().join("nueva-carpeta").join("reparada.img");
-    let res = e.core.export(rid, &out, &mut NullProgress).unwrap();
+    let res = e.core.export(rid, &out, false, &mut NullProgress).unwrap();
     assert!(res.verified, "{:?}", res.remaining_findings);
     let r = e.core.get_rebuild(rid).unwrap();
     assert_eq!(r.status, "done");
@@ -95,7 +95,7 @@ fn open_scan_plan_export_report() {
     assert_eq!(e.core.get_session(sid).unwrap().status, "exported");
     assert!(e.core.findings(sid).unwrap().iter().all(|f| f.fixed_in_rebuild));
     // Nunca sobrescribe.
-    assert!(e.core.export(rid, &out, &mut NullProgress).is_err());
+    assert!(e.core.export(rid, &out, false, &mut NullProgress).is_err());
 
     // La imagen reparada se puede abrir y analizar como cualquier otra.
     let src2 = e.core.open_image(&out).unwrap();
@@ -121,7 +121,7 @@ fn export_after_restart_recomputes_plan() {
     let sid = e.core.scan(vol, &mut NullProgress).unwrap();
     let rid = e.core.plan(sid, &mut NullProgress).unwrap();
     e.core.plans.lock().unwrap().clear(); // como tras reiniciar la app
-    let res = e.core.export(rid, &e.dir.path().join("out.img"), &mut NullProgress).unwrap();
+    let res = e.core.export(rid, &e.dir.path().join("out.img"), false, &mut NullProgress).unwrap();
     assert!(res.verified);
 }
 
@@ -349,4 +349,161 @@ fn repair_through_helper_process() {
     assert_eq!((tx.status.as_str(), tx.mode.as_str()), ("verified", "helper"));
     e.core.rollback_tx(tx.id, false, &mut NullProgress).unwrap();
     assert_eq!(e.core.transactions().unwrap()[0].status, "rolled_back");
+}
+
+// ── Volúmenes cifrados (F6b) ─────────────────────────────────────────────────
+
+const LUKS_PASS: &str = "clave de prueba";
+
+fn has_cryptsetup() -> bool {
+    std::process::Command::new("cryptsetup").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+/// Volumen HFS+ (opcionalmente dañado) cifrado con LUKS2 por cryptsetup, en frío.
+fn luks_image(e: &Env, name: &str, damage: Option<Damage>) -> PathBuf {
+    let path = image(e, name, damage);
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_len(f.metadata().unwrap().len() + (4 << 20)).unwrap();
+    let pass = e.dir.path().join("pass");
+    std::fs::write(&pass, LUKS_PASS).unwrap();
+    let o = std::process::Command::new("cryptsetup")
+        .args(["reencrypt", "--batch-mode", "--encrypt", "--type", "luks2", "--reduce-device-size", "4M"])
+        .args(["--luks2-metadata-size", "16k", "--luks2-keyslots-size", "1m", "--sector-size", "4096"])
+        .args(["--pbkdf", "pbkdf2", "--pbkdf-force-iterations", "1000", "--key-file"])
+        .arg(&pass)
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    path
+}
+
+fn secret(s: &str) -> blocksmith_crypto_layers::Secret {
+    blocksmith_crypto_layers::Secret::new(s.as_bytes().to_vec())
+}
+
+#[test]
+fn encrypted_volume_unlock_scan_export_and_repair() {
+    if !has_cryptsetup() {
+        eprintln!("cryptsetup no está instalado: se omite");
+        return;
+    }
+    let e = env();
+    let path = luks_image(&e, "cifrada.img", Some(Damage::FolderAndThreadLost));
+    let original = std::fs::read(&path).unwrap();
+    let vol = e.core.open_image(&path).unwrap().volumes.remove(0);
+    assert_eq!((vol.fs_type.as_str(), vol.encrypted), ("unknown", true));
+    let layer = vol.encryption.as_ref().unwrap();
+    assert_eq!((layer.scheme.as_str(), layer.unlocked, layer.keyslots), ("luks2", false, 1));
+    assert!(layer.header_ok && layer.backup_headers_ok);
+
+    // Sin clave no se puede analizar; con una clave mala, tampoco.
+    assert!(e.core.scan(vol.id, &mut NullProgress).is_err());
+    let err = e.core.unlock_volume(vol.id, secret("mala")).unwrap_err().to_string();
+    assert!(err.contains("no es correcta"), "{err}");
+
+    let vol = e.core.unlock_volume(vol.id, secret(LUKS_PASS)).unwrap();
+    assert_eq!(vol.fs_type, "hfsplus");
+    assert_eq!(vol.name.as_deref(), Some("BlockSmith Test"));
+    assert!(vol.encryption.as_ref().unwrap().unlocked);
+    let sid = e.core.scan(vol.id, &mut NullProgress).unwrap();
+    assert!(e.core.get_session(sid).unwrap().counts.critical > 0);
+    let rid = e.core.plan(sid, &mut NullProgress).unwrap();
+
+    // Exportación cifrada (por defecto): misma cabecera, se verifica descifrando.
+    let out = e.dir.path().join("reparada-cifrada.img");
+    let res = e.core.export(rid, &out, false, &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    let exported = std::fs::read(&out).unwrap();
+    assert!(exported[..1 << 20] == original[..1 << 20], "la cabecera LUKS debe quedar igual");
+    let other = e.core.open_image(&out).unwrap().volumes.remove(0);
+    assert_eq!(other.fs_type, "unknown");
+    e.core.unlock_volume(other.id, secret(LUKS_PASS)).unwrap();
+    let osid = e.core.scan(other.id, &mut NullProgress).unwrap();
+    let counts = e.core.get_session(osid).unwrap().counts;
+    assert_eq!(counts.critical + counts.minor, 0, "la copia cifrada exportada está sana");
+
+    // Exportación en claro, solo si se pide.
+    let plain = e.dir.path().join("reparada-en-claro.img");
+    assert!(e.core.export(rid, &plain, true, &mut NullProgress).unwrap().verified);
+    let pdev = blocksmith_io::RawImage::open(&plain).unwrap();
+    assert!(Volume::open(&pdev).unwrap().is_some(), "en claro es directamente un volumen HFS+");
+
+    // Reparación en el propio origen, cifrando las escrituras; y deshacer.
+    let res = e.core.repair_in_place(rid, "BlockSmith Test", &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    let repaired = std::fs::read(&path).unwrap();
+    assert!(repaired[..1 << 20] == original[..1 << 20], "la reparación no toca la cabecera");
+    let tx = e.core.transactions().unwrap().remove(0);
+    e.core.rollback_tx(tx.id, false, &mut NullProgress).unwrap();
+    assert!(std::fs::read(&path).unwrap() == original);
+
+    // Al bloquear se olvida la clave.
+    let locked = e.core.lock_volume(vol.id).unwrap();
+    assert!(!locked.encryption.unwrap().unlocked);
+    assert!(e.core.scan(vol.id, &mut NullProgress).is_err());
+}
+
+#[test]
+fn encryption_header_backup_and_repair() {
+    if !has_cryptsetup() {
+        return;
+    }
+    let e = env();
+    let path = luks_image(&e, "cabecera.img", None);
+    let original = std::fs::read(&path).unwrap();
+    let vol = e.core.open_image(&path).unwrap().volumes.remove(0);
+    let backup = e.dir.path().join("cabecera.bak");
+    e.core.backup_encryption_header(vol.id, &backup).unwrap();
+    assert!(e.core.backup_encryption_header(vol.id, &backup).is_err(), "no sobrescribe");
+
+    // Copia secundaria dañada: se ve en la vista 16 y se repara desde la primaria.
+    let mut bytes = original.clone();
+    bytes[16384 + 700..16384 + 800].fill(0x41);
+    std::fs::write(&path, &bytes).unwrap();
+    let layers = e.core.encryption_layers().unwrap();
+    assert!(!layers[0].backup_headers_ok && layers[0].repairable, "{:?}", layers[0].copies);
+    assert!(e.core.repair_encryption_header(vol.id, None, "otro", &mut NullProgress).is_err());
+    let name = layers[0].confirm_name.clone();
+    assert_eq!(name, format!("volumen {}", vol.id));
+    let r = e.core.repair_encryption_header(vol.id, None, &name, &mut NullProgress).unwrap();
+    assert!(r.layer.header_ok && r.layer.backup_headers_ok && !r.layer.repairable, "{:?}", r.layer.copies);
+    assert!(std::path::Path::new(&r.undo_log_path).exists());
+
+    // Las dos copias perdidas: se restaura la copia de seguridad y el volumen se desbloquea.
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[..64 << 10].fill(0);
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(e.core.encryption_layers().unwrap()[0].copies.iter().all(|c| !c.ok));
+    assert!(e.core.repair_encryption_header(vol.id, None, &name, &mut NullProgress).is_err());
+    e.core.repair_encryption_header(vol.id, Some(&backup), &name, &mut NullProgress).unwrap();
+    let v = e.core.unlock_volume(vol.id, secret(LUKS_PASS)).unwrap();
+    assert_eq!(v.fs_type, "hfsplus");
+    // Una copia de seguridad de otro volumen se rechaza.
+    let other = luks_image(&e, "otro.img", None);
+    let ovol = e.core.open_image(&other).unwrap().volumes.remove(0);
+    let err =
+        e.core.repair_encryption_header(ovol.id, Some(&backup), &format!("volumen {}", ovol.id), &mut NullProgress);
+    assert!(err.is_err());
+}
+
+#[test]
+fn encrypted_repair_through_helper_is_verified_by_the_app() {
+    let helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/blocksmith-helper");
+    if !helper.exists() || !has_cryptsetup() {
+        return;
+    }
+    std::env::set_var("BLOCKSMITH_HELPER_PATH", &helper);
+    std::env::set_var("BLOCKSMITH_HELPER_ELEVATION", "none");
+    let e = env();
+    *e.core.force_helper.lock().unwrap() = true;
+    let path = luks_image(&e, "helper.img", Some(Damage::NodeUnreadable));
+    let vol = e.core.open_image(&path).unwrap().volumes.remove(0);
+    e.core.unlock_volume(vol.id, secret(LUKS_PASS)).unwrap();
+    let sid = e.core.scan(vol.id, &mut NullProgress).unwrap();
+    let rid = e.core.plan(sid, &mut NullProgress).unwrap();
+    assert_eq!(e.core.preflight(rid).unwrap().mode, "helper");
+    let res = e.core.repair_in_place(rid, "BlockSmith Test", &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    assert_eq!(e.core.transactions().unwrap()[0].status, "verified");
 }

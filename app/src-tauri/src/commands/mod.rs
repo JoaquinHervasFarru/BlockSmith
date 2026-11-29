@@ -117,10 +117,11 @@ pub async fn start_export(
     jobs: State<'_, JobManager>,
     rebuild_id: i64,
     out_path: String,
+    plain: Option<bool>,
 ) -> Cmd<u64> {
     let core = core.inner().clone();
     Ok(jobs.spawn(app, "export", move |p| {
-        let r = core.export(rebuild_id, &PathBuf::from(out_path), p)?;
+        let r = core.export(rebuild_id, &PathBuf::from(out_path), plain.unwrap_or(false), p)?;
         Ok(serde_json::to_value(r).unwrap_or_default())
     }))
 }
@@ -329,4 +330,63 @@ pub async fn list_open_devices() -> Cmd<Vec<DeviceOption>> {
     {
         Err("la lista de discos aún no está disponible en este sistema; abre el dispositivo por su ruta (p. ej. /dev/disk4) o crea una imagen".into())
     }
+}
+
+// ── Cifrado (F6b) ─────────────────────────────────────────────────────────────
+
+/// Desbloquea un volumen cifrado con una contraseña o con el contenido de un archivo
+/// de clave. El secreto no se guarda: solo la clave derivada, en memoria.
+#[tauri::command]
+pub async fn unlock_volume(
+    core: State<'_, Arc<Core>>,
+    volume_id: i64,
+    password: Option<String>,
+    key_file: Option<String>,
+) -> Cmd<VolumeDto> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let secret = match (password, key_file) {
+            (Some(p), _) => blocksmith_crypto_layers::Secret::new(p.into_bytes()),
+            (None, Some(path)) => blocksmith_crypto_layers::Secret::new(
+                std::fs::read(&path).map_err(|e| format!("no se pudo leer el archivo de clave: {e}"))?,
+            ),
+            (None, None) => return Err("indica una contraseña o un archivo de clave".to_string()),
+        };
+        core.unlock_volume(volume_id, secret).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn lock_volume(core: State<'_, Arc<Core>>, volume_id: i64) -> Cmd<VolumeDto> {
+    Ok(core.lock_volume(volume_id)?)
+}
+
+#[tauri::command]
+pub async fn list_encryption_layers(core: State<'_, Arc<Core>>) -> Cmd<Vec<EncryptionLayerDto>> {
+    Ok(core.encryption_layers()?)
+}
+
+#[tauri::command]
+pub async fn backup_encryption_header(core: State<'_, Arc<Core>>, volume_id: i64, out_path: String) -> Cmd<String> {
+    Ok(core.backup_encryption_header(volume_id, &PathBuf::from(out_path))?)
+}
+
+/// Repara la cabecera de cifrado (desde la otra copia o desde `backup_path`).
+#[tauri::command]
+pub async fn start_header_repair(
+    app: AppHandle,
+    core: State<'_, Arc<Core>>,
+    jobs: State<'_, JobManager>,
+    volume_id: i64,
+    backup_path: Option<String>,
+    confirm: String,
+) -> Cmd<u64> {
+    let core = core.inner().clone();
+    Ok(jobs.spawn(app, "header_repair", move |p| {
+        let r =
+            core.repair_encryption_header(volume_id, backup_path.as_deref().map(std::path::Path::new), &confirm, p)?;
+        Ok(serde_json::to_value(r).unwrap_or_default())
+    }))
 }

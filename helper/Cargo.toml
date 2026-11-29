@@ -13,6 +13,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+blocksmith-crypto-layers = { version = "0.1.0", path = "../crates/crypto-layers" }
 anyhow = "1.0.104"
 base64 = "0.23.1"
 blocksmith-fs-core = { version = "0.1.0", path = "../crates/fs-core" }

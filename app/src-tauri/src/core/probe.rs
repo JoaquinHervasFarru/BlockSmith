@@ -22,6 +22,8 @@ pub struct ProbedVolume {
     pub folder_count: Option<u32>,
     pub case_sensitive: bool,
     pub journaled: bool,
+    /// Capa de cifrado detectada (el sistema de archivos interior se conoce al desbloquear).
+    pub encryption: Option<blocksmith_crypto_layers::EncryptionInfo>,
 }
 
 pub fn scheme_label(s: Scheme) -> &'static str {
@@ -33,7 +35,7 @@ pub fn scheme_label(s: Scheme) -> &'static str {
     }
 }
 
-fn identify(dev: &dyn BlockDevice) -> IoResult<Option<&'static str>> {
+pub(crate) fn identify(dev: &dyn BlockDevice) -> IoResult<Option<&'static str>> {
     if blocksmith_partition::apfs_container::is_apfs_container(dev)? {
         return Ok(Some("apfs"));
     }
@@ -80,6 +82,23 @@ pub fn probe(dev: &dyn BlockDevice) -> IoResult<(Scheme, Vec<ProbedVolume>)> {
                 folder_count: Some(vh.folder_count),
                 case_sensitive: vh.is_hfsx(),
                 journaled: vh.is_journaled(),
+                encryption: None,
+            });
+        } else if let Ok(Some(layer)) = blocksmith_crypto_layers::detect(&slice) {
+            out.push(ProbedVolume {
+                partition_index: idx,
+                offset: start,
+                length: len,
+                fs_type: "unknown",
+                name: part_name.or_else(|| layer.info().label.clone()),
+                block_size: 0,
+                total_blocks: 0,
+                free_blocks: 0,
+                file_count: None,
+                folder_count: None,
+                case_sensitive: false,
+                journaled: false,
+                encryption: Some(layer.info()),
             });
         } else if let Some(fs) = identify(&slice)? {
             out.push(ProbedVolume {
@@ -95,6 +114,7 @@ pub fn probe(dev: &dyn BlockDevice) -> IoResult<(Scheme, Vec<ProbedVolume>)> {
                 folder_count: None,
                 case_sensitive: false,
                 journaled: false,
+                encryption: None,
             });
         }
     }

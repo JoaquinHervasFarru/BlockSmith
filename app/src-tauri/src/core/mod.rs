@@ -4,6 +4,7 @@
 //! Todas las operaciones son bloqueantes; los comandos Tauri las ejecutan en hilos
 //! de trabajo. La base de datos solo se bloquea durante cada consulta.
 
+pub mod crypto;
 pub mod dto;
 pub mod health;
 pub mod probe;
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use blocksmith_fs_core::{DiffChange, Finding, ObjectType, Progress, RebuildPlan, Severity};
 use blocksmith_fs_hfsplus::rebuild::plan_rebuild;
 use blocksmith_fs_hfsplus::{scan_volume, Volume};
-use blocksmith_io::{open_image, BlockDevice, Slice};
+use blocksmith_io::{open_image, BlockDevice};
 use blocksmith_rebuilder::export_image;
 use rusqlite::{params, OptionalExtension, Row};
 use thiserror::Error;
@@ -61,7 +62,7 @@ impl From<CoreError> for String {
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
-fn now() -> String {
+pub(crate) fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
@@ -110,6 +111,13 @@ fn capabilities(fs_type: &str) -> CapabilitiesDto {
                     .into(),
             ),
         },
+        "unknown" => CapabilitiesDto {
+            scan: "no",
+            recover: "no",
+            rebuild: "no",
+            write_in_place: "no",
+            note: Some("Volumen cifrado: desbloquéalo con su contraseña o su clave para ver qué contiene.".into()),
+        },
         other => CapabilitiesDto {
             scan: "no",
             recover: "no",
@@ -148,6 +156,8 @@ pub struct Core {
     pub(crate) tx_fail_after: Mutex<Option<u32>>,
     /// Solo desarrollo: usa el helper aunque el destino sea escribible (`BLOCKSMITH_FORCE_HELPER=1`).
     pub(crate) force_helper: Mutex<bool>,
+    /// Claves de los volúmenes cifrados desbloqueados en esta sesión (solo en memoria).
+    pub(crate) unlocked: Mutex<HashMap<i64, blocksmith_crypto_layers::UnlockedLayer>>,
 }
 
 /// Datos mínimos para reabrir un volumen.
@@ -171,6 +181,7 @@ impl Core {
             trees: Mutex::default(),
             tx_fail_after: Mutex::new(fail),
             force_helper: Mutex::new(force),
+            unlocked: Mutex::default(),
         }
     }
 
@@ -236,6 +247,7 @@ impl Core {
                 serde_json::to_string(probe::scheme_label(scheme)).unwrap_or_default()
             ],
         )?;
+        let mut layers = Vec::new();
         for v in vols {
             tx.execute(
                 "INSERT INTO volumes (source_id, partition_index, offset_bytes, length_bytes, fs_type, name, block_size,
@@ -247,9 +259,15 @@ impl Core {
                     if v.journaled { "clean" } else { "none" }
                 ],
             )?;
+            if let Some(info) = v.encryption {
+                layers.push((tx.last_insert_rowid(), info));
+            }
         }
         tx.commit()?;
         drop(conn);
+        for (volume_id, info) in layers {
+            self.store_layer(volume_id, &info)?;
+        }
         self.get_source(source_id)
     }
 
@@ -338,12 +356,16 @@ impl Core {
                         journaled: r.get(13)?,
                         journal_state: r.get(14)?,
                         encrypted: r.get(15)?,
+                        encryption: None,
                         last_session: None,
                     })
                 },
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("volumen {id} no encontrado")))?;
+        if v.encrypted {
+            v.encryption = self.encryption_layer(id)?;
+        }
         let last: Option<i64> = self
             .db
             .conn()
@@ -420,9 +442,8 @@ impl Core {
         loc: &VolumeLocation,
         progress: &mut dyn Progress,
     ) -> CoreResult<()> {
-        let dev = Self::open_location(loc)?;
-        let slice = Slice::new(dev.as_ref(), loc.offset, loc.length)?;
-        let vol = Volume::open(&slice)?
+        let dev = self.volume_device(volume_id, loc)?;
+        let vol = Volume::open(dev.as_ref())?
             .ok_or_else(|| CoreError::Invalid("ya no hay un volumen HFS+ en esa posición".into()))?;
         let scan = scan_volume(&vol, progress)?;
         let snap = TreeSnapshot { root_id: 2, entries: scan.catalog.entries() };
@@ -528,9 +549,8 @@ impl Core {
 
     pub(crate) fn compute_plan(&self, volume_id: i64, progress: &mut dyn Progress) -> CoreResult<RebuildPlan> {
         let loc = self.location(volume_id)?;
-        let dev = Self::open_location(&loc)?;
-        let slice = Slice::new(dev.as_ref(), loc.offset, loc.length)?;
-        let vol = Volume::open(&slice)?
+        let dev = self.volume_device(volume_id, &loc)?;
+        let vol = Volume::open(dev.as_ref())?
             .ok_or_else(|| CoreError::Invalid("ya no hay un volumen HFS+ en esa posición".into()))?;
         let scan = scan_volume(&vol, progress)?;
         progress.phase("Plan de reconstrucción");
@@ -692,7 +712,15 @@ impl Core {
     }
 
     /// Exporta la imagen reparada y la verifica.
-    pub fn export(&self, rebuild_id: i64, out: &Path, progress: &mut dyn Progress) -> CoreResult<ExportResultDto> {
+    /// Exporta la reconstrucción a una imagen nueva. Un volumen cifrado se exporta
+    /// cifrado (misma cabecera, misma clave) salvo que `plain` pida el volumen descifrado.
+    pub fn export(
+        &self,
+        rebuild_id: i64,
+        out: &Path,
+        plain: bool,
+        progress: &mut dyn Progress,
+    ) -> CoreResult<ExportResultDto> {
         let rebuild = self.get_rebuild(rebuild_id)?;
         let session = self.get_session(rebuild.session_id)?;
         let loc = self.location(session.volume_id)?;
@@ -718,9 +746,19 @@ impl Core {
         if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
+        let volume_id = session.volume_id;
+        let encrypted = self.get_volume(volume_id)?.encrypted;
+        let plain_out = encrypted && plain;
         self.db.conn().execute("UPDATE rebuilds SET status = 'exporting' WHERE id = ?1", [rebuild_id])?;
-        let dev = Self::open_location(&loc)?;
-        let report = match export_image(dev.as_ref(), loc.offset, loc.length, &plan, out, progress) {
+        let result = if plain_out {
+            let vdev = self.volume_device(volume_id, &loc)?;
+            export_image(vdev.as_ref(), 0, vdev.len(), &plan, out, progress)
+        } else {
+            let target_plan = self.plan_for_target(volume_id, &loc, &plan)?;
+            let dev = Self::open_location(&loc)?;
+            export_image(dev.as_ref(), loc.offset, loc.length, &target_plan, out, progress)
+        };
+        let report = match result {
             Ok(r) => r,
             Err(e) => {
                 let cancelled = matches!(e, blocksmith_rebuilder::ExportError::Cancelled);
@@ -732,9 +770,19 @@ impl Core {
             }
         };
         progress.phase("Verificando la imagen reparada");
-        let fixed = open_image(out)?;
-        let slice = Slice::new(fixed.as_ref(), loc.offset, loc.length)?;
-        let vol = Volume::open(&slice)?
+        let out_loc = VolumeLocation {
+            path: out.to_string_lossy().to_string(),
+            offset: if plain_out { 0 } else { loc.offset },
+            length: if plain_out { open_image(out)?.len() } else { loc.length },
+            fs_type: loc.fs_type.clone(),
+        };
+        let out_part = crypto::PartView::open(&out_loc)?;
+        // La cabecera no cambia: la imagen cifrada se descifra con la misma clave.
+        let fixed: Box<dyn BlockDevice> = match self.unlocked_layer(volume_id) {
+            Some(layer) if encrypted && !plain_out => Box::new(layer.device(out_part)),
+            _ => Box::new(out_part),
+        };
+        let vol = Volume::open(fixed.as_ref())?
             .ok_or_else(|| CoreError::Invalid("la imagen exportada no contiene el volumen".into()))?;
         let verify = scan_volume(&vol, progress)?;
         let remaining: Vec<FindingDto> = verify

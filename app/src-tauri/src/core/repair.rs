@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use blocksmith_fs_core::{Progress, Severity, WritePhase};
 use blocksmith_fs_hfsplus::{scan_volume, Volume};
 use blocksmith_helper::{sha256_hex, HelperEvent, Job};
-use blocksmith_io::{open_image, Slice};
+use blocksmith_io::open_image;
 use blocksmith_txwriter::device::{assess, undo_on_target_device, Assessment};
 use blocksmith_txwriter::{
     apply, inspect, mark_verified, prepare, roll_forward, rollback, Control, FileTarget, Observer, PlannedWrite,
@@ -147,7 +147,7 @@ fn helper_path() -> Option<PathBuf> {
 }
 
 /// Ejecuta el helper (con elevación si hace falta) y traduce sus eventos al progreso.
-fn run_helper(args: &[String], progress: &mut dyn Progress) -> CoreResult<HelperEvent> {
+pub(crate) fn run_helper(args: &[String], progress: &mut dyn Progress) -> CoreResult<HelperEvent> {
     let helper = helper_path()
         .ok_or_else(|| CoreError::Invalid("no se encontró blocksmith-helper junto a la aplicación".into()))?;
     let elev = elevation().ok_or_else(|| {
@@ -465,9 +465,8 @@ impl Core {
     ) -> CoreResult<Vec<FindingDto>> {
         progress.phase("Verificando el volumen");
         let loc = self.location(volume_id)?;
-        let dev = open_image(&loc.path)?;
-        let slice = Slice::new(dev.as_ref(), loc.offset, loc.length)?;
-        let vol = Volume::open(&slice)?
+        let dev = self.volume_device(volume_id, &loc)?;
+        let vol = Volume::open(dev.as_ref())?
             .ok_or_else(|| CoreError::Invalid("el origen ya no contiene un volumen HFS+".into()))?;
         let scan = scan_volume(&vol, progress)?;
         Ok(scan
@@ -528,7 +527,10 @@ impl Core {
         let undo_dir = self.undo_dir()?;
         std::fs::create_dir_all(&undo_dir)?;
         let target_len = open_image(&loc.path)?.len();
-        let job = Job::from_plan(&plan, &loc.path, target_len, loc.offset, loc.length, &expected);
+        // En un volumen cifrado se escriben los sectores ya cifrados: el helper nunca ve la clave.
+        let encrypted = self.get_volume(session.volume_id)?.encrypted;
+        let target_plan = self.plan_for_target(session.volume_id, &loc, &plan)?;
+        let job = Job::from_plan(&target_plan, &loc.path, target_len, loc.offset, loc.length, &expected);
         let mode = pre.mode;
         self.db().conn().execute(
             "INSERT INTO write_transactions (rebuild_id, device_path, status, undo_log_path, blocks_total, started_at, helper_version, mode)
@@ -617,6 +619,15 @@ impl Core {
             let ev = run_helper(&args, progress);
             let _ = std::fs::remove_file(&job_path);
             match ev? {
+                // El helper no puede verificar un volumen cifrado (no tiene la clave): lo hace la app.
+                HelperEvent::Done { .. } if encrypted => {
+                    remaining = self.verify_source(session.volume_id, r.session_id, progress)?;
+                    verified = remaining.is_empty();
+                    if verified {
+                        // El registro de deshacer puede ser del administrador: si no se puede marcar, no pasa nada.
+                        let _ = mark_verified(&undo);
+                    }
+                }
                 HelperEvent::Done { verified: v, findings, .. } => {
                     verified = v;
                     remaining = findings
@@ -801,7 +812,8 @@ impl Core {
             roll_forward(Path::new(&t.undo_log_path), &mut dest)?;
             drop(dest);
             let session = self.get_session(t.session_id)?;
-            let ok = self.verify_source(session.volume_id, t.session_id, progress)?.is_empty();
+            let ok =
+                self.verify_source(session.volume_id, t.session_id, progress).map(|f| f.is_empty()).unwrap_or(false);
             if ok {
                 mark_verified(Path::new(&t.undo_log_path))?;
             }
@@ -814,7 +826,19 @@ impl Core {
                 "--undo".into(),
                 t.undo_log_path.clone(),
             ];
+            let encrypted = self.get_volume(self.get_session(t.session_id)?.volume_id)?.encrypted;
             match run_helper(&args, progress)? {
+                HelperEvent::Done { .. } if encrypted => {
+                    let session = self.get_session(t.session_id)?;
+                    let ok = self
+                        .verify_source(session.volume_id, t.session_id, progress)
+                        .map(|f| f.is_empty())
+                        .unwrap_or(false);
+                    if ok {
+                        let _ = mark_verified(Path::new(&t.undo_log_path));
+                    }
+                    ok
+                }
                 HelperEvent::Done { verified, .. } => verified,
                 HelperEvent::Error { message, .. } => return Err(CoreError::Invalid(message)),
                 other => return Err(CoreError::Invalid(format!("respuesta inesperada del helper: {other:?}"))),

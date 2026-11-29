@@ -32,6 +32,7 @@ pub struct VolumeDto {
     pub journaled: bool,
     pub journal_state: String,
     pub encrypted: bool,
+    pub encryption: Option<EncryptionLayerDto>,
     pub capabilities: CapabilitiesDto,
     pub last_session: Option<SessionSummaryDto>,
 }
@@ -198,4 +199,37 @@ pub struct SettingsDto {
 
 fn default_true() -> bool {
     true
+}
+
+/// Capa de cifrado de un volumen. Solo tipos y estado: nunca claves.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EncryptionLayerDto {
+    pub id: i64,
+    pub volume_id: i64,
+    pub scheme: String,
+    pub cipher: Option<String>,
+    pub header_ok: bool,
+    pub backup_headers_ok: bool,
+    pub protectors: Vec<String>,
+    pub detected_at: String,
+    pub uuid: Option<String>,
+    pub label: Option<String>,
+    pub keyslots: i64,
+    pub data_offset: i64,
+    pub copies: Vec<blocksmith_crypto_layers::HeaderCopy>,
+    /// Desbloqueado en esta sesión de la app (la clave solo está en memoria).
+    pub unlocked: bool,
+    /// Hay una copia buena con la que reparar la dañada.
+    pub repairable: bool,
+    /// Texto que hay que escribir para confirmar una reparación (el nombre del volumen).
+    pub confirm_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeaderRepairDto {
+    pub layer: EncryptionLayerDto,
+    pub bytes_written: i64,
+    pub undo_log_path: String,
 }

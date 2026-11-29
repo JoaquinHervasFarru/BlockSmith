@@ -155,6 +155,11 @@ fn safety(target: &Path, undo: &Path) -> anyhow::Result<()> {
 fn verify_volume(target: &Path, base: u64, len: u64) -> anyhow::Result<(bool, Vec<String>)> {
     let dev = open_image(target)?;
     let slice = Slice::new(dev.as_ref(), base, len)?;
+    // Un volumen cifrado no se puede verificar aquí: el helper no recibe nunca la clave.
+    // Lo verifica la app, que es quien la tiene, al recibir el resultado.
+    if Volume::open(&slice)?.is_none() && blocksmith_crypto_layers::detect(&slice).ok().flatten().is_some() {
+        return Ok((false, vec![]));
+    }
     let vol = Volume::open(&slice)?.context("el destino ya no contiene un volumen HFS+")?;
     let scan = scan_volume(&vol, &mut Quiet)?;
     let codes: Vec<String> =
