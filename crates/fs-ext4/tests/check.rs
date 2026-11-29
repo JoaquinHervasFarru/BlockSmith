@@ -1,6 +1,7 @@
 //! Verificación con volúmenes reales y daños aplicados con debugfs. e2fsck -fn hace
 //! de juez independiente: en los volúmenes sanos ni él ni BlockSmith deben encontrar
 //! nada, y cada daño lo deben detectar los dos.
+#![cfg(unix)]
 
 mod common;
 

@@ -9,6 +9,7 @@ pub mod groups;
 pub mod htree;
 pub mod inode;
 pub mod jbd2;
+pub mod rebuild;
 pub mod superblock;
 pub mod volume;
 

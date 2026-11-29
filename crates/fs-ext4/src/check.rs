@@ -47,6 +47,17 @@ pub struct Ext4Scan {
     /// Entradas de directorio que hay que quitar: (directorio, bloque lógico, offset).
     pub bad_entries: Vec<(u32, u64, usize)>,
     pub lost_found: Option<u32>,
+    /// Posición de «.» y «..» de cada carpeta: (bloque lógico, offset).
+    pub dot_at: HashMap<u32, (u64, usize)>,
+    pub dotdot_at: HashMap<u32, (u64, usize)>,
+    /// Entradas con el tipo equivocado: (carpeta, bloque lógico, offset, tipo correcto).
+    pub filetype_fix: Vec<(u32, u64, usize, u8)>,
+    /// Bloques de directorio con entradas rotas: (carpeta, bloque lógico, offset del fallo).
+    pub broken_blocks: Vec<(u32, u64, usize)>,
+    /// Carpetas con un índice htree que no es válido.
+    pub htree_bad: Vec<u32>,
+    /// Inodos con la suma, i_blocks o el tamaño de carpeta equivocados.
+    pub inode_fix: BTreeSet<u32>,
     pub journal_pending: bool,
     /// Funciones que impiden reconstruir con seguridad (bigalloc, meta_bg…).
     pub unsupported: Vec<&'static str>,
@@ -298,6 +309,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
     let mut inodes: BTreeMap<u32, InodeState> = BTreeMap::new();
     let mut xattr_refs: HashMap<u64, u32> = HashMap::new();
     let mut fragmented = 0u64;
+    let mut inode_fix: BTreeSet<u32> = BTreeSet::new();
     for g in 0..sb.group_count() {
         check_cancel(progress)?;
         progress.advance(g as u64, sb.group_count() as u64);
@@ -330,6 +342,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
             }
             if let Some(s) = seed {
                 if !inode.checksum_ok(s) {
+                    inode_fix.insert(number);
                     f.push(
                         "EXT4_INODE_CHECKSUM",
                         Severity::Minor,
@@ -407,6 +420,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
                     own * (bs / 512)
                 };
                 if inode.blocks != expected && !inode.is_fast_symlink() {
+                    inode_fix.insert(number);
                     f.push(
                         "EXT4_INODE_BLOCKS",
                         Severity::Minor,
@@ -421,6 +435,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
             if inode.is_dir() && !inode.has_flag(flags::INLINE_DATA) && map.problems.is_empty() {
                 let last = map.runs.iter().map(|r| r.logical + r.len as u64).max().unwrap_or(0);
                 if inode.size < last * bs || !inode.size.is_multiple_of(bs) {
+                    inode_fix.insert(number);
                     f.push(
                         "EXT4_DIR_SIZE",
                         Severity::Minor,
@@ -488,6 +503,11 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
     let mut parent: HashMap<u32, u32> = HashMap::new();
     let mut refs: HashMap<u32, u32> = HashMap::new();
     let mut bad_entries = Vec::new();
+    let mut dot_at: HashMap<u32, (u64, usize)> = HashMap::new();
+    let mut dotdot_at: HashMap<u32, (u64, usize)> = HashMap::new();
+    let mut filetype_fix = Vec::new();
+    let mut broken_blocks = Vec::new();
+    let mut htree_bad = Vec::new();
     let dirs: Vec<u32> = inodes.iter().filter(|(_, s)| s.inode.is_dir()).map(|(n, _)| *n).collect();
     let filetype = sb.has_incompat(incompat::FILETYPE);
     for (k, d) in dirs.iter().enumerate() {
@@ -496,6 +516,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
         let st = &inodes[d];
         let read = fs.read_dir(&st.inode);
         for (blk, e) in &read.errors {
+            broken_blocks.push((*d, *blk, e.offset));
             f.push(
                 "EXT4_DIR_ENTRY",
                 Severity::Critical,
@@ -524,6 +545,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
         for e in read.entries {
             if e.name == b"." {
                 got_dot = true;
+                dot_at.insert(*d, (e.block, e.offset));
                 if e.inode != *d {
                     f.push(
                         "EXT4_DIR_DOT",
@@ -540,6 +562,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
             if e.name == b".." {
                 got_dotdot = true;
                 dotdot.insert(*d, e.inode);
+                dotdot_at.insert(*d, (e.block, e.offset));
                 continue;
             }
             let target = inodes.get(&e.inode);
@@ -564,6 +587,7 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
             }
             let t = target.expect("comprobado");
             if filetype && e.file_type != dirent_type(t.inode.mode) {
+                filetype_fix.push((*d, e.block, e.offset, dirent_type(t.inode.mode)));
                 f.push(
                     "EXT4_DIR_FILETYPE",
                     Severity::Minor,
@@ -617,8 +641,8 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
                 json!({}),
             );
         }
-        if st.inode.has_flag(flags::INDEX) {
-            check_htree(fs, *d, st, &mut f);
+        if st.inode.has_flag(flags::INDEX) && !check_htree(fs, *d, st, &mut f) {
+            htree_bad.push(*d);
         }
         children.insert(*d, kids);
     }
@@ -962,14 +986,21 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
         duplicates,
         bad_entries,
         lost_found,
+        dot_at,
+        dotdot_at,
+        filetype_fix,
+        broken_blocks,
+        htree_bad,
+        inode_fix,
         journal_pending,
         unsupported,
     })
 }
 
 /// Comprueba la estructura del índice htree (sin recalcular los hashes).
-fn check_htree(fs: &Ext4, d: u32, st: &InodeState, f: &mut Findings) {
-    let mut problem = |msg: String| {
+/// Devuelve false si no es válido.
+fn check_htree(fs: &Ext4, d: u32, st: &InodeState, f: &mut Findings) -> bool {
+    let problem = |f: &mut Findings, msg: String| {
         f.push(
             "EXT4_HTREE",
             Severity::Minor,
@@ -978,11 +1009,11 @@ fn check_htree(fs: &Ext4, d: u32, st: &InodeState, f: &mut Findings) {
             None,
             format!("Carpeta {d}: {msg}"),
             json!({}),
-        )
+        );
+        false
     };
     if !fs.sb.has_compat(compat::DIR_INDEX) {
-        problem("tiene índice htree, pero el volumen no admite índices".into());
-        return;
+        return problem(f, "tiene índice htree, pero el volumen no admite índices".into());
     }
     let blocks: u64 = st.map.runs.iter().map(|r| r.logical + r.len as u64).max().unwrap_or(0);
     let phys = |l: u64| {
@@ -992,25 +1023,51 @@ fn check_htree(fs: &Ext4, d: u32, st: &InodeState, f: &mut Findings) {
             .find(|r| (r.logical..r.logical + r.len as u64).contains(&l))
             .map(|r| r.physical + l - r.logical)
     };
-    let Some(root) = phys(0).and_then(|p| fs.block(p).ok()).and_then(|b| parse_dx_root(&b)) else {
-        problem("la raíz del índice htree no es válida".into());
-        return;
+    let seed = fs.csum_seed().map(|s| st.inode.csum_seed(s));
+    // Suma de un bloque del índice (metadata_csum).
+    let dx_ok = |b: &[u8]| {
+        let Some(s) = seed else { return true };
+        let Some(co) = crate::dir::dx_count_offset(b) else { return false };
+        crate::dir::dx_checksum(s, b, co)
+            .is_some_and(|(at, c)| u32::from_le_bytes(b[at..at + 4].try_into().expect("4")) == c)
     };
+    let Some(root_block) = phys(0).and_then(|p| fs.block(p).ok()) else {
+        return problem(f, "no se puede leer la raíz del índice htree".into());
+    };
+    let Some(root) = parse_dx_root(&root_block) else {
+        return problem(f, "la raíz del índice htree no es válida".into());
+    };
+    if !dx_ok(&root_block) {
+        return problem(f, "la suma de la raíz del índice htree no coincide".into());
+    }
+    // Capacidad esperada de cada bloque del índice: lo que cabe tras el contador (y la
+    // cola dx_tail de 8 bytes con metadata_csum).
+    let bs = fs.sb.block_size as usize;
+    let tail = if seed.is_some() { 8 } else { 0 };
+    let limit_of = |count_offset: usize| ((bs - count_offset - tail) / 8) as u16;
+    let root_co = 0x18 + root_block[0x18 + 5] as usize;
+    if root.limit != limit_of(root_co) {
+        return problem(
+            f,
+            format!("la raíz del índice indica capacidad {} y debería ser {}", root.limit, limit_of(root_co)),
+        );
+    }
     let max_levels = if fs.sb.has_incompat(incompat::LARGEDIR) { 2 } else { 1 };
     if root.indirect_levels > max_levels || !matches!(root.hash_version, 0..=5) {
-        problem(format!("índice htree con {} niveles y hash {}", root.indirect_levels, root.hash_version));
-        return;
+        return problem(f, format!("índice htree con {} niveles y hash {}", root.indirect_levels, root.hash_version));
     }
     let mut frontier = root.entries.clone();
     for _ in 0..root.indirect_levels {
         let mut next = Vec::new();
         for (_, blk) in &frontier {
-            match phys(*blk as u64).and_then(|p| fs.block(p).ok()).and_then(|b| parse_dx_node(&b)) {
-                Some(e) => next.extend(e),
-                None => {
-                    problem(format!("el nodo del índice en el bloque {blk} no es válido"));
-                    return;
+            let block = phys(*blk as u64).and_then(|p| fs.block(p).ok());
+            match block.as_deref().and_then(parse_dx_node) {
+                Some(_) if block.as_deref().is_some_and(|b| u16::from_le_bytes([b[8], b[9]]) != limit_of(8)) => {
+                    return problem(f, format!("el nodo del índice en el bloque {blk} tiene una capacidad imposible"))
                 }
+                Some(e) if dx_ok(block.as_deref().expect("leído")) => next.extend(e),
+                Some(_) => return problem(f, format!("la suma del nodo del índice en el bloque {blk} no coincide")),
+                None => return problem(f, format!("el nodo del índice en el bloque {blk} no es válido")),
             }
         }
         frontier = next;
@@ -1018,15 +1075,14 @@ fn check_htree(fs: &Ext4, d: u32, st: &InodeState, f: &mut Findings) {
     let mut last = 0u32;
     for (i, (hash, blk)) in frontier.iter().enumerate() {
         if *blk as u64 >= blocks || *blk == 0 {
-            problem(format!("el índice apunta al bloque {blk}, fuera de la carpeta"));
-            return;
+            return problem(f, format!("el índice apunta al bloque {blk}, fuera de la carpeta"));
         }
         if i > 0 && *hash < last {
-            problem("las entradas del índice no están ordenadas por hash".into());
-            return;
+            return problem(f, "las entradas del índice no están ordenadas por hash".into());
         }
         last = *hash;
     }
+    true
 }
 
 impl Ext4Scan {

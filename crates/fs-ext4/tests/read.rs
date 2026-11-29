@@ -1,6 +1,7 @@
 //! Lectura de volúmenes reales: BlockSmith debe ver exactamente el árbol de origen
 //! (nombres, tipos, contenido, destinos de enlaces y enlaces duros) en ext2, ext3 y
 //! varias configuraciones de ext4. Se omite si no hay e2fsprogs.
+#![cfg(unix)]
 
 mod common;
 

@@ -166,6 +166,32 @@ pub fn parse_dx_node(b: &[u8]) -> Option<Vec<(u32, u32)>> {
     Some(out)
 }
 
+/// Posición del contador (limit, count) en un bloque del índice htree: 0x20 en la raíz
+/// y 8 en los nodos intermedios. `None` si el bloque no es del índice.
+pub fn dx_count_offset(b: &[u8]) -> Option<usize> {
+    if parse_dx_root(b).is_some() {
+        Some(0x18 + b[0x18 + 5] as usize)
+    } else if parse_dx_node(b).is_some() {
+        Some(8)
+    } else {
+        None
+    }
+}
+
+/// Suma de un bloque del índice htree (metadata_csum): cubre las entradas en uso y el
+/// campo reservado de la cola `dx_tail`, que está tras `limit` entradas.
+pub fn dx_checksum(seed: u32, b: &[u8], count_offset: usize) -> Option<(usize, u32)> {
+    let limit = le_u16(b, count_offset) as usize;
+    let count = le_u16(b, count_offset + 2) as usize;
+    let tail = count_offset + 8 * limit;
+    if tail + 8 > b.len() || count > limit {
+        return None;
+    }
+    let c = crate::checksum::crc32c(seed, &b[..count_offset + 8 * count]);
+    let c = crate::checksum::crc32c(c, &b[tail..tail + 4]);
+    Some((tail + 4, crate::checksum::crc32c(c, &[0u8; 4])))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

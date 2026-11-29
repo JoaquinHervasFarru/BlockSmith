@@ -20,4 +20,5 @@ blocksmith-io = { version = "0.1.0", path = "../io" }
 thiserror = "2.0.21"
 
 [dev-dependencies]
+blocksmith-rebuilder = { path = "../rebuilder" }
 tempfile = "3.27.0"

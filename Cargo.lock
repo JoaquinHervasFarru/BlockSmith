@@ -525,6 +525,7 @@ version = "0.1.0"
 dependencies = [
  "blocksmith-fs-core",
  "blocksmith-io",
+ "blocksmith-rebuilder",
  "crc32c",
  "serde_json",
  "tempfile",
