@@ -363,12 +363,10 @@ impl Core {
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("volumen {id} no encontrado")))?;
-        if v.encrypted {
-            v.encryption = self.encryption_layer(id)?;
-            // Bloqueado: aunque ya se sepa qué contiene, no se puede leer hasta desbloquearlo.
-            if !v.encryption.as_ref().is_some_and(|l| l.unlocked) {
-                v.capabilities = capabilities("unknown");
-            }
+        v.encryption = self.encryption_layer(id)?;
+        // Bloqueado: aunque ya se sepa qué contiene, no se puede leer hasta desbloquearlo.
+        if v.encrypted && !v.encryption.as_ref().is_some_and(|l| l.unlocked) {
+            v.capabilities = capabilities("unknown");
         }
         let last: Option<i64> = self
             .db

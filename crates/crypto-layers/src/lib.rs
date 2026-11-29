@@ -10,6 +10,7 @@ pub mod bitlocker;
 pub mod cipher;
 pub mod corestorage;
 pub mod device;
+pub mod fscrypt;
 pub mod kdf;
 pub mod luks;
 
@@ -109,6 +110,8 @@ pub enum CryptoError {
 pub enum Layer {
     Luks(Box<luks::Header>),
     Bitlocker(Box<bitlocker::Header>),
+    /// Solo detección (ver [`corestorage`]).
+    CoreStorage(Box<corestorage::Header>),
 }
 
 impl Layer {
@@ -116,6 +119,7 @@ impl Layer {
         match self {
             Self::Luks(h) => h.info(),
             Self::Bitlocker(h) => h.info(),
+            Self::CoreStorage(h) => h.info(),
         }
     }
 
@@ -124,6 +128,9 @@ impl Layer {
         match self {
             Self::Luks(h) => h.unlock(dev, secret),
             Self::Bitlocker(h) => h.unlock(dev, secret),
+            Self::CoreStorage(_) => Err(CryptoError::Unsupported(
+                "el desbloqueo de Core Storage (FileVault 2 de macOS 10.7–10.12) aún no está disponible: desbloquéalo en un Mac y crea una imagen del volumen ya descifrado",
+            )),
         }
     }
 
@@ -133,6 +140,7 @@ impl Layer {
         match self {
             Self::Luks(h) => h.repair_writes(),
             Self::Bitlocker(h) => h.repair_writes(),
+            Self::CoreStorage(_) => None,
         }
     }
 }
@@ -142,7 +150,10 @@ pub fn detect(dev: &dyn BlockDevice) -> Result<Option<Layer>, CryptoError> {
     if let Some(h) = luks::probe(dev)? {
         return Ok(Some(Layer::Luks(Box::new(h))));
     }
-    Ok(bitlocker::probe(dev)?.map(|h| Layer::Bitlocker(Box::new(h))))
+    if let Some(h) = bitlocker::probe(dev)? {
+        return Ok(Some(Layer::Bitlocker(Box::new(h))));
+    }
+    Ok(corestorage::probe(dev)?.map(|h| Layer::CoreStorage(Box::new(h))))
 }
 
 #[cfg(test)]

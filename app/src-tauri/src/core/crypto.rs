@@ -134,7 +134,10 @@ impl Core {
                 serde_json::to_string(&info.copies).unwrap_or_default(),
             ],
         )?;
-        c.execute("UPDATE volumes SET encrypted = 1, encryption_kind = 'software' WHERE id = ?1", [volume_id])?;
+        // fscrypt cifra carpetas sueltas: el volumen se sigue pudiendo leer sin clave.
+        if info.scheme != blocksmith_crypto_layers::SchemeKind::Fscrypt {
+            c.execute("UPDATE volumes SET encrypted = 1, encryption_kind = 'software' WHERE id = ?1", [volume_id])?;
+        }
         Ok(())
     }
 
@@ -284,6 +287,9 @@ impl Core {
                 return Err(CoreError::Invalid(
                     "BitLocker guarda tres copias de sus metadatos repartidas por el disco: lo importante es conservar la clave de recuperación de 48 dígitos".into(),
                 ))
+            }
+            Layer::CoreStorage(_) => {
+                return Err(CoreError::Invalid("la copia de seguridad de Core Storage aún no está disponible".into()))
             }
         };
         let bytes = part.read_vec(0, end as usize)?;

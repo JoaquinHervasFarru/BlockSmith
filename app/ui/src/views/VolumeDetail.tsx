@@ -20,7 +20,7 @@ export function VolumeDetail() {
   if (!vol.data) return <Loading />;
   const v = vol.data;
   const enc = v.encryption;
-  const locked = !!enc && !enc.unlocked;
+  const locked = v.encrypted && !!enc && !enc.unlocked;
   const lock = async () => {
     try {
       await backend.lockVolume(v.id);
@@ -70,7 +70,13 @@ export function VolumeDetail() {
           message="Monta el volumen una vez en macOS para que se apliquen antes de reconstruirlo; el análisis puede mostrar problemas que desaparecerían al aplicarlas." />
       )}
 
-      {enc && (
+      {enc?.scheme === "fscrypt" && (
+        <p className="callout callout--info">
+          <Lock aria-hidden /> Este ext4 tiene carpetas cifradas con fscrypt. Los metadatos del volumen están en claro, así que se
+          puede verificar sin la clave; el contenido y los nombres de esas carpetas siguen cifrados.
+        </p>
+      )}
+      {enc && enc.scheme !== "fscrypt" && (
         <section className="card">
           <div className="card__header">
             <h3>Cifrado · {schemeLabel[enc.scheme]}</h3>

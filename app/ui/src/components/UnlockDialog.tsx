@@ -39,6 +39,20 @@ export function UnlockDialog({ volumeId, layer, onUnlocked, onCancel }: {
   }, [onCancel, busy]);
 
   const recoveryError = recoveryKeyError(recovery);
+  if (layer.scheme === "corestorage") {
+    return (
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="unlock-title" onClick={onCancel}>
+        <div className="modal__panel card card--pad stack" onClick={(e) => e.stopPropagation()}>
+          <div className="row"><KeyRound className="confirm__icon" aria-hidden /><h3 id="unlock-title">Core Storage (FileVault 2)</h3></div>
+          <p className="muted">
+            Es el cifrado de macOS 10.7 a 10.12. BlockSmith lo reconoce, pero aún no puede desbloquearlo. Desbloquéalo en un Mac
+            (en Utilidad de Discos) y crea una imagen del volumen ya descifrado para analizarla aquí.
+          </p>
+          <div className="row confirm__actions"><button className="btn btn--secondary" onClick={onCancel}>Cerrar</button></div>
+        </div>
+      </div>
+    );
+  }
   const ready = suspended || (mode === "password" ? password.length > 0 : mode === "recovery" ? recoveryError === null : keyFile !== null);
   const submit = async () => {
     if (!ready || busy) return;

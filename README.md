@@ -4,9 +4,10 @@ Verificación, recuperación y reconstrucción de directorios de disco para HFS+
 con capa de cifrado, monitorización S.M.A.R.T. y medio de arranque externo.
 
 Plan técnico aprobado: [`docs/BlockSmith-Plan-Tecnico-v3.pdf`](docs/BlockSmith-Plan-Tecnico-v3.pdf).
-Estado actual: **F5 completada** — además de analizar, reparar en una imagen nueva (F1–F3) y vigilar la
-salud de los discos (F4), BlockSmith puede **reparar en el propio origen** (imagen o disco) de forma
-transaccional, con copia de deshacer, y recuperar transacciones interrumpidas.
+Estado actual: **F6b completada** — además de analizar, reparar en una imagen nueva (F1–F3), vigilar la
+salud de los discos (F4) y reparar en el propio origen con copia de deshacer (F5), BlockSmith trabaja con
+**volúmenes cifrados** (LUKS1/LUKS2 y BitLocker): los desbloquea, los analiza y los repara sin tocar su
+cifrado, y repara sus cabeceras (vista 16).
 
 [![CI](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/ci.yml/badge.svg)](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/ci.yml)
 [![HFS+ en macOS](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/macos-hfs.yml/badge.svg)](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/macos-hfs.yml)
@@ -95,6 +96,26 @@ Si el usuario puede escribir en el destino (una imagen suya), todo ocurre dentro
 
 El helper repite todas las comprobaciones por su cuenta, solo acepta un trabajo cuyo hash coincide con el
 que aprobó la app y verifica el volumen al terminar.
+
+## Volúmenes cifrados
+
+| Esquema | Qué hace BlockSmith |
+|---|---|
+| **LUKS1 / LUKS2** | Desbloqueo con contraseña o archivo de clave (PBKDF2, Argon2i/id; AES-XTS y AES-CBC-ESSIV; sectores de 512 a 4096 bytes). Estado de las dos copias de la cabecera de LUKS2, reparación de una a partir de la otra y restauración desde una copia de `luksHeaderBackup` |
+| **BitLocker / To Go** | Desbloqueo con clave de recuperación de 48 dígitos, contraseña, archivo .BEK o sin secreto si el cifrado está suspendido (AES-XTS y AES-CBC). Estado y reparación de las tres copias de los metadatos. El difusor de Windows 7 se detecta pero no se descifra |
+| **Core Storage** | Se detecta (FileVault 2 de macOS 10.7–10.12); el desbloqueo aún no está disponible |
+| **fscrypt** | Se detecta; los metadatos de ext4 están en claro y no hace falta la clave para verificarlo |
+
+- La clave solo se guarda en memoria mientras la app está abierta; nunca en la base de datos ni en el historial.
+- El análisis y la reconstrucción trabajan sobre la vista descifrada. La exportación sale **cifrada por defecto**
+  (misma cabecera y misma contraseña); en claro, solo si se pide expresamente.
+- La reparación en el origen cifra los sectores antes de pasarlos al helper, que nunca ve la clave.
+- Desde la CLI: `blocksmith-cli scan|rebuild <imagen> --key-file <archivo>` (`-` lee la clave de la entrada
+  estándar) y `--plain-output` para exportar en claro.
+
+Validación: `cryptsetup` (como programa externo) cifra los volúmenes LUKS de prueba y lee los BitLocker que
+genera BlockSmith, obteniendo la misma clave con cada protector; en la CI, el kernel abre ambos con
+device-mapper y el contenido debe coincidir byte a byte con el que descifra BlockSmith.
 
 ## Salud de los discos
 

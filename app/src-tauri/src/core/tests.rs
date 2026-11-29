@@ -553,3 +553,20 @@ fn bitlocker_volume_unlock_and_metadata_repair() {
     assert!(r.layer.copies.iter().all(|c| c.ok), "{:?}", r.layer.copies);
     assert!(std::fs::read(&path).unwrap() == b.image);
 }
+
+#[test]
+fn fscrypt_is_reported_without_locking_the_volume() {
+    let e = env();
+    let img = e.dir.path().join("ext4.img");
+    std::fs::File::create(&img).unwrap().set_len(16 << 20).unwrap();
+    let Ok(o) = std::process::Command::new("mkfs.ext4").args(["-q", "-O", "encrypt", "-F"]).arg(&img).output() else {
+        return;
+    };
+    if !o.status.success() {
+        return;
+    }
+    let v = e.core.open_image(&img).unwrap().volumes.remove(0);
+    assert_eq!((v.fs_type.as_str(), v.encrypted), ("ext4", false));
+    assert_eq!(v.encryption.as_ref().unwrap().scheme, "fscrypt");
+    assert!(e.core.encryption_layers().unwrap().is_empty(), "no es una cabecera que reparar");
+}

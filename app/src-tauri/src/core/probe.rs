@@ -101,6 +101,9 @@ pub fn probe(dev: &dyn BlockDevice) -> IoResult<(Scheme, Vec<ProbedVolume>)> {
                 encryption: Some(layer.info()),
             });
         } else if let Some(fs) = identify(&slice)? {
+            // fscrypt no envuelve el volumen: se informa, pero se puede leer sin clave.
+            let encryption =
+                if fs == "ext4" { blocksmith_crypto_layers::fscrypt::probe(&slice).ok().flatten() } else { None };
             out.push(ProbedVolume {
                 partition_index: idx,
                 offset: start,
@@ -114,7 +117,7 @@ pub fn probe(dev: &dyn BlockDevice) -> IoResult<(Scheme, Vec<ProbedVolume>)> {
                 folder_count: None,
                 case_sensitive: false,
                 journaled: false,
-                encryption: None,
+                encryption,
             });
         }
     }
