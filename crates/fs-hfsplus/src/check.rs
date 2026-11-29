@@ -633,8 +633,22 @@ pub fn scan_volume(vol: &Volume<'_>, progress: &mut dyn Progress) -> FsResult<Hf
             format!("El volumen declara {} bytes y el dispositivo solo tiene {available}", vh.volume_bytes()),
         );
     }
-    match vol.alternate_header()? {
-        Some(alt) if alt.block_size == vh.block_size && alt.total_blocks == vh.total_blocks => {}
+    let expected_alt = vol.alternate_header_offsets().first().copied();
+    match vol.alternate_header_at()? {
+        Some((off, alt)) if alt.block_size == vh.block_size && alt.total_blocks == vh.total_blocks => {
+            if Some(off) != expected_alt {
+                f.simple(
+                    "HFS_ALT_HEADER_MISPLACED",
+                    Severity::Minor,
+                    ObjectType::Header,
+                    format!(
+                        "La copia alternativa del Volume Header está en el byte {} y debería estar al final de la partición ({})",
+                        off - vol.offset,
+                        expected_alt.unwrap_or(0) - vol.offset
+                    ),
+                );
+            }
+        }
         Some(_) => f.simple(
             "HFS_ALT_HEADER_MISMATCH",
             Severity::Minor,

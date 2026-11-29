@@ -357,12 +357,10 @@ pub fn plan_rebuild(vol: &Volume<'_>, scan: &HfsScan) -> FsResult<RebuildPlan> {
     used.set_range(0, head);
     let tail = ((vh.volume_bytes().saturating_sub(1024)) / bs) as u32;
     used.set_range(tail, total.saturating_sub(tail));
-    // La copia alternativa se reescribe donde está (o donde indica TN1150 si no se
-    // encuentra), relativa al inicio del volumen como el resto de escrituras.
-    let alt_offset = match vol.alternate_header_at()? {
-        Some((off, _)) => off,
-        None => vol.alternate_header_offsets().first().copied().unwrap_or(vol.offset + vh.volume_bytes() - 1024),
-    } - vol.offset;
+    // La copia alternativa se escribe donde indica TN1150 (penúltimo sector de la
+    // partición), aunque estuviera en otro sitio; offset relativo al volumen.
+    let alt_offset =
+        vol.alternate_header_offsets().first().copied().unwrap_or(vol.offset + vh.volume_bytes() - 1024) - vol.offset;
     if alt_offset / bs < total as u64 {
         used.set(alt_offset as u32 / bs as u32);
     }

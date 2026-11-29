@@ -273,3 +273,32 @@ fn alternate_header_at_partition_end() {
     let serious: Vec<_> = after.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();
     assert!(serious.is_empty(), "{serious:#?}");
 }
+
+/// Volumen más pequeño que su partición, con la copia alternativa al final de su
+/// último bloque: fsck lo da por dañado («Volume header needs minor repair»). El
+/// escaneo lo avisa y la reconstrucción la escribe al final de la partición.
+#[test]
+fn misplaced_alternate_header_is_reported_and_moved() {
+    let img = build_volume(&opts(), &sample_tree()).unwrap();
+    let mut part = img.clone();
+    part.extend(std::iter::repeat_n(0u8, 1 << 20));
+    let end = part.len();
+    let dev = MemoryDevice::new(part.clone());
+    let vol = Volume::open(&dev).unwrap().unwrap();
+    let s = scan_volume(&vol, &mut Quiet).unwrap();
+    let codes: Vec<&str> = s.result.findings.iter().map(|f| f.code.as_str()).collect();
+    assert!(codes.contains(&"HFS_ALT_HEADER_MISPLACED"), "{codes:?}");
+    if let Some((ok, out)) = fsck_ok(&part) {
+        assert!(!ok, "fsck debería quejarse del volumen original:\n{out}");
+    }
+    let plan = plan_rebuild(&vol, &s).unwrap();
+    let mut out = part.clone();
+    apply_in_memory(&mut out, 0, end as u64, &plan).unwrap();
+    assert_eq!(out[end - 1024..end - 512], out[1024..1536]);
+    let after = scan(&MemoryDevice::new(out.clone()));
+    let serious: Vec<_> = after.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();
+    assert!(serious.is_empty(), "{serious:#?}");
+    if let Some((ok, txt)) = fsck_ok(&out) {
+        assert!(ok, "fsck rechaza el resultado:\n{txt}");
+    }
+}
