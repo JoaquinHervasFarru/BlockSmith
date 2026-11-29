@@ -68,7 +68,7 @@ fn bitlocker_volume_made_by_windows() {
         ),
     );
     if !Path::new(&format!("{letter}:\\")).exists() {
-        notice(&format!("no se pudo crear el disco virtual: se omite. {}", created.lines().last().unwrap_or("")));
+        notice(&format!("no se pudo crear el disco virtual: se omite. {}", created.lines().next_back().unwrap_or("")));
         return;
     }
     std::fs::write(format!("{letter}:\\hola.txt"), "Hola desde Windows").unwrap();
@@ -79,7 +79,7 @@ fn bitlocker_volume_made_by_windows() {
         _ => {
             notice(&format!(
                 "manage-bde no pudo cifrar el volumen: se omite. {}",
-                out.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("")
+                out.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("")
             ));
             diskpart(dir.path(), &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
             return;
