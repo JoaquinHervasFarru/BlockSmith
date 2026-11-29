@@ -54,6 +54,18 @@ impl<T: BlockDevice + ?Sized> BlockDevice for Box<T> {
     }
 }
 
+impl<T: BlockDevice + ?Sized> BlockDevice for &T {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+    fn sector_size(&self) -> u32 {
+        (**self).sector_size()
+    }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> IoResult<()> {
+        (**self).read_exact_at(offset, buf)
+    }
+}
+
 /// Abre un archivo de imagen detectando el formato (UDIF o raw).
 pub fn open_image(path: impl AsRef<std::path::Path>) -> IoResult<Box<dyn BlockDevice>> {
     let raw = RawImage::open(path)?;

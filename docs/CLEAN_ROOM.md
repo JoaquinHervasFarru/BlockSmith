@@ -25,7 +25,7 @@ código, interfaz, textos, nombre, logotipo y paleta.
 | fs-apfs | Apple File System Reference (Apple Developer) |
 | fs-ntfs | Documentación pública de la estructura de NTFS |
 | fs-ext4 | Documentación del kernel Linux: ext4 Data Structures and Algorithms, jbd2 |
-| crypto-layers | LUKS2 On-Disk Format Specification; documentación pública de BitLocker |
+| crypto-layers | LUKS On-Disk Format Specification 1.2.3 (LUKS1) y LUKS2 On-Disk Format Specification; IEEE 1619 (XTS) y RFC 6070 (vectores de prueba); documentación pública de BitLocker. `cryptsetup` (GPL) solo como oráculo en las pruebas, invocado como programa externo |
 | smart | ATA/ATAPI Command Set (ACS) y SAT (ATA PASS-THROUGH), NVM Express Base Specification (log 0x02), documentación del formato JSON de `smartctl` (se invoca como programa externo, sin enlazar código GPL) |
 | UI | Diseño propio (docs/design-system.md) |
 
