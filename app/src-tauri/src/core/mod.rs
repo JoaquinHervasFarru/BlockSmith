@@ -18,9 +18,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use blocksmith_engine::AnyVolume;
 use blocksmith_fs_core::{DiffChange, Finding, ObjectType, Progress, RebuildPlan, Severity};
-use blocksmith_fs_hfsplus::rebuild::plan_rebuild;
-use blocksmith_fs_hfsplus::{scan_volume, Volume};
 use blocksmith_io::{open_image, BlockDevice};
 use blocksmith_rebuilder::export_image;
 use rusqlite::{params, OptionalExtension, Row};
@@ -111,6 +110,15 @@ fn capabilities(fs_type: &str) -> CapabilitiesDto {
                     .into(),
             ),
         },
+        "ext4" => CapabilitiesDto {
+            scan: "yes",
+            recover: "no",
+            rebuild: "yes",
+            write_in_place: "yes",
+            note: Some(
+                "ext2, ext3 y ext4. La reconstrucción se puede exportar a una imagen nueva o aplicar en el propio origen, con copia de deshacer. Si el journal tiene transacciones pendientes, antes hay que montarlo o reproducirlo.".into(),
+            ),
+        },
         "unknown" => CapabilitiesDto {
             scan: "no",
             recover: "no",
@@ -128,12 +136,16 @@ fn capabilities(fs_type: &str) -> CapabilitiesDto {
                 match other {
                     "apfs" => "APFS",
                     "ntfs" => "NTFS",
-                    "ext4" => "ext4",
                     _ => "este sistema de archivos",
                 }
             )),
         },
     }
+}
+
+/// Abre el volumen de la posición guardada, del formato que sea.
+pub(crate) fn open_volume(dev: &dyn BlockDevice) -> CoreResult<AnyVolume<'_>> {
+    AnyVolume::open(dev)?.ok_or_else(|| CoreError::Invalid("ya no hay un volumen reconocible en esa posición".into()))
 }
 
 /// Progreso que además corta si se cancela (lo implementan los trabajos).
@@ -410,7 +422,7 @@ impl Core {
     /// Escanea un volumen y guarda la sesión. Devuelve el id de sesión.
     pub fn scan(&self, volume_id: i64, progress: &mut dyn Progress) -> CoreResult<i64> {
         let loc = self.location(volume_id)?;
-        if !matches!(loc.fs_type.as_str(), "hfsplus" | "hfsx") {
+        if !blocksmith_engine::SUPPORTED.contains(&loc.fs_type.as_str()) {
             return Err(CoreError::Invalid(capabilities(&loc.fs_type).note.unwrap_or_default()));
         }
         let caps = serde_json::to_string(&capabilities(&loc.fs_type)).unwrap_or_default();
@@ -445,14 +457,14 @@ impl Core {
         progress: &mut dyn Progress,
     ) -> CoreResult<()> {
         let dev = self.volume_device(volume_id, loc)?;
-        let vol = Volume::open(dev.as_ref())?
-            .ok_or_else(|| CoreError::Invalid("ya no hay un volumen HFS+ en esa posición".into()))?;
-        let scan = scan_volume(&vol, progress)?;
-        let snap = TreeSnapshot { root_id: 2, entries: scan.catalog.entries() };
+        let vol = open_volume(dev.as_ref())?;
+        let scan = vol.scan(progress)?;
+        let (root_id, entries) = scan.tree();
+        let snap = TreeSnapshot { root_id, entries };
         let snap_path = self.session_tree_path(session_id);
         snap.save(&snap_path)?;
-        let r = &scan.result;
-        let pending = r.findings.iter().any(|f| f.code == "HFS_JOURNAL_PENDING");
+        let r = scan.result();
+        let pending = scan.journal_pending();
         let mut conn = self.db.conn();
         let tx = conn.transaction()?;
         insert_findings(&tx, session_id, &r.findings)?;
@@ -552,11 +564,10 @@ impl Core {
     pub(crate) fn compute_plan(&self, volume_id: i64, progress: &mut dyn Progress) -> CoreResult<RebuildPlan> {
         let loc = self.location(volume_id)?;
         let dev = self.volume_device(volume_id, &loc)?;
-        let vol = Volume::open(dev.as_ref())?
-            .ok_or_else(|| CoreError::Invalid("ya no hay un volumen HFS+ en esa posición".into()))?;
-        let scan = scan_volume(&vol, progress)?;
+        let vol = open_volume(dev.as_ref())?;
+        let scan = vol.scan(progress)?;
         progress.phase("Plan de reconstrucción");
-        Ok(plan_rebuild(&vol, &scan)?)
+        Ok(vol.plan_rebuild(&scan)?)
     }
 
     /// Calcula el plan de reconstrucción de una sesión y lo guarda. Devuelve el id.
@@ -784,11 +795,11 @@ impl Core {
             Some(layer) if encrypted && !plain_out => Box::new(layer.device(out_part)),
             _ => Box::new(out_part),
         };
-        let vol = Volume::open(fixed.as_ref())?
+        let vol = AnyVolume::open(fixed.as_ref())?
             .ok_or_else(|| CoreError::Invalid("la imagen exportada no contiene el volumen".into()))?;
-        let verify = scan_volume(&vol, progress)?;
+        let verify = vol.scan(progress)?;
         let remaining: Vec<FindingDto> = verify
-            .result
+            .result()
             .findings
             .iter()
             .filter(|f| f.severity != Severity::Cosmetic)

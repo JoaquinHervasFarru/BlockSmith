@@ -82,7 +82,9 @@ export function ApplyView() {
         <h3>2 · Cómo se protege el volumen</h3>
         <ul className="checklist">
           <li><CircleCheck aria-hidden /> Antes de escribir se guarda una copia de cada bloque que se va a modificar en <span className="mono">{p.undoDir}</span>.</li>
-          <li><CircleCheck aria-hidden /> Las estructuras nuevas se escriben en espacio libre; la cabecera del volumen se actualiza al final. Un corte antes deja la versión anterior intacta.</li>
+          {p.fsType === "ext4"
+            ? <li><CircleCheck aria-hidden /> ext4 se repara en su sitio: si la escritura se corta, el volumen puede quedar a medias hasta revertirla o completarla, y ambas cosas devuelven un estado coherente.</li>
+            : <li><CircleCheck aria-hidden /> Las estructuras nuevas se escriben en espacio libre; la cabecera del volumen se actualiza al final. Un corte antes deja la versión anterior intacta.</li>}
           <li><CircleCheck aria-hidden /> Si algo se interrumpe, al volver a abrir BlockSmith podrás revertir o completar la transacción.</li>
           <li><CircleCheck aria-hidden /> Al terminar, el volumen se analiza de nuevo para confirmar que quedó sano.</li>
         </ul>

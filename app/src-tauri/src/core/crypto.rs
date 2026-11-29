@@ -8,9 +8,8 @@
 use std::path::Path;
 
 use blocksmith_crypto_layers::{detect, luks, CryptoError, EncryptionInfo, Layer, Secret, UnlockedLayer};
+use blocksmith_engine::AnyVolume;
 use blocksmith_fs_core::{BlockWrite, Progress, RebuildPlan, WritePhase};
-use blocksmith_fs_hfsplus::volume::volume_name;
-use blocksmith_fs_hfsplus::Volume;
 use blocksmith_helper::{sha256_hex, HelperEvent, Job};
 use blocksmith_io::{open_image, BlockDevice, IoError, IoResult};
 use blocksmith_txwriter::device::assess;
@@ -207,23 +206,23 @@ impl Core {
         drop(secret);
         self.store_layer(volume_id, &layer.info())?;
         let plain = unlocked.device(&part);
-        if let Some(vol) = Volume::open(&plain)? {
-            let vh = &vol.vh;
+        if let Ok(Some(vol)) = AnyVolume::open(&plain) {
+            let v = vol.summary();
             self.db().conn().execute(
                 "UPDATE volumes SET fs_type = ?1, name = COALESCE(?2, name), block_size = ?3, total_blocks = ?4,
                     free_blocks = ?5, file_count = ?6, folder_count = ?7, case_sensitive = ?8, journaled = ?9,
                     journal_state = CASE WHEN ?9 THEN 'clean' ELSE 'none' END
                  WHERE id = ?10",
                 params![
-                    if vh.is_hfsx() { "hfsx" } else { "hfsplus" },
-                    volume_name(&vol),
-                    vh.block_size,
-                    vh.total_blocks as i64,
-                    vh.free_blocks as i64,
-                    vh.file_count,
-                    vh.folder_count,
-                    vh.is_hfsx(),
-                    vh.is_journaled(),
+                    v.fs_type,
+                    v.name,
+                    v.block_size,
+                    v.total_blocks as i64,
+                    v.free_blocks as i64,
+                    v.file_count,
+                    v.folder_count,
+                    v.case_sensitive,
+                    v.journaled,
                     volume_id
                 ],
             )?;

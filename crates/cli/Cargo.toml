@@ -17,7 +17,8 @@ blocksmith-crypto-layers = { version = "0.1.0", path = "../crypto-layers" }
 anyhow = "1.0.104"
 clap = { version = "4.5.61", features = ["derive"] }
 blocksmith-fs-core = { version = "0.1.0", path = "../fs-core" }
-blocksmith-fs-hfsplus = { version = "0.1.0", path = "../fs-hfsplus" }
+blocksmith-engine = { version = "0.1.0", path = "../engine" }
+blocksmith-fs-ext4 = { version = "0.1.0", path = "../fs-ext4" }
 blocksmith-io = { version = "0.1.0", path = "../io" }
 blocksmith-partition = { version = "0.1.0", path = "../partition" }
 blocksmith-smart = { version = "0.1.0", path = "../smart" }

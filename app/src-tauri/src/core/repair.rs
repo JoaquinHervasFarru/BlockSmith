@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use blocksmith_fs_core::{Progress, Severity, WritePhase};
-use blocksmith_fs_hfsplus::{scan_volume, Volume};
 use blocksmith_helper::{sha256_hex, HelperEvent, Job};
 use blocksmith_io::open_image;
 use blocksmith_txwriter::device::{assess, undo_on_target_device, Assessment};
@@ -42,6 +41,7 @@ pub struct PreflightDto {
     pub rebuild_id: i64,
     pub target: String,
     pub volume_name: Option<String>,
+    pub fs_type: String,
     /// in_process | helper | unavailable
     pub mode: &'static str,
     pub checks: Vec<PreflightCheck>,
@@ -433,6 +433,7 @@ impl Core {
             rebuild_id,
             target: loc.path,
             volume_name: session.volume_name,
+            fs_type: session.fs_type,
             mode,
             checks,
             can_proceed,
@@ -466,11 +467,10 @@ impl Core {
         progress.phase("Verificando el volumen");
         let loc = self.location(volume_id)?;
         let dev = self.volume_device(volume_id, &loc)?;
-        let vol = Volume::open(dev.as_ref())?
-            .ok_or_else(|| CoreError::Invalid("el origen ya no contiene un volumen HFS+".into()))?;
-        let scan = scan_volume(&vol, progress)?;
+        let vol = super::open_volume(dev.as_ref())?;
+        let scan = vol.scan(progress)?;
         Ok(scan
-            .result
+            .result()
             .findings
             .iter()
             .filter(|f| f.severity != Severity::Cosmetic)

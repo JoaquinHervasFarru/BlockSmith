@@ -8,9 +8,13 @@ import { jobKindLabel } from "../lib/labels";
 import { useJobs } from "../store/jobs";
 import type { JobKind } from "../types/api";
 
+const HFS_SCAN = ["Cabecera del volumen", "Árbol de extents", "Catálogo: estructura", "Catálogo: coherencia", "Extents y bitmap de asignación"];
+const EXT4_SCAN = ["Superbloque y grupos", "Fase 1: inodos y bloques", "Fase 2: directorios", "Fase 3: conectividad",
+  "Fase 4: recuento de enlaces", "Fase 5: bitmaps y contadores"];
+
 const PHASES: Record<JobKind, string[]> = {
-  scan: ["Cabecera del volumen", "Árbol de extents", "Catálogo: estructura", "Catálogo: coherencia", "Extents y bitmap de asignación"],
-  plan: ["Cabecera del volumen", "Árbol de extents", "Catálogo: estructura", "Catálogo: coherencia", "Extents y bitmap de asignación", "Plan de reconstrucción"],
+  scan: HFS_SCAN,
+  plan: [...HFS_SCAN, "Plan de reconstrucción"],
   export: ["Copiando la imagen", "Aplicando la reconstrucción", "Verificando la imagen reparada"],
   health: ["Leyendo la salud de los discos"],
   repair: ["Comprobaciones previas", "Recalculando el plan sobre el contenido actual", "Guardando la copia de deshacer",
@@ -51,8 +55,12 @@ export function Job() {
 
   const phases = useMemo(() => {
     if (!job) return [];
-    const base = PHASES[job.kind];
+    let base = PHASES[job.kind];
     if (FIXED_STEPS.has(job.kind)) return base;
+    // El análisis de ext4 tiene sus propias fases: se reconocen por la primera.
+    if ((job.kind === "scan" || job.kind === "plan") && job.log.some((l) => l.phase === EXT4_SCAN[0])) {
+      base = job.kind === "plan" ? [...EXT4_SCAN, "Plan de reconstrucción"] : EXT4_SCAN;
+    }
     // Fases que el motor emita y no estén en la lista conocida se añaden al final.
     const extra = job.log.map((l) => l.phase).filter((p) => p && !base.includes(p));
     return [...base, ...new Set(extra)];

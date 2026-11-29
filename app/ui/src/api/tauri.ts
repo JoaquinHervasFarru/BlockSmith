@@ -15,7 +15,7 @@ export const tauriBackend: Backend = {
       directory: false,
       title: "Abrir imagen de disco",
       filters: [
-        { name: "Imágenes de disco", extensions: ["dmg", "img", "iso", "raw", "bin", "dd", "hfs"] },
+        { name: "Imágenes de disco", extensions: ["dmg", "img", "iso", "raw", "bin", "dd", "hfs", "ext2", "ext3", "ext4"] },
         { name: "Todos los archivos", extensions: ["*"] },
       ],
     });

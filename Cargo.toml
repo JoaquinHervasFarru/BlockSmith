@@ -10,6 +10,7 @@ members = [
     "crates/fs-apfs",
     "crates/fs-ntfs",
     "crates/fs-ext4",
+    "crates/engine",
     "crates/analyzer",
     "crates/rebuilder",
     "crates/txwriter",

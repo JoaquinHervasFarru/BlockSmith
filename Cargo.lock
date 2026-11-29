@@ -425,6 +425,7 @@ name = "blocksmith-app"
 version = "0.1.0"
 dependencies = [
  "blocksmith-crypto-layers",
+ "blocksmith-engine",
  "blocksmith-fs-core",
  "blocksmith-fs-hfsplus",
  "blocksmith-health",
@@ -456,8 +457,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blocksmith-crypto-layers",
+ "blocksmith-engine",
  "blocksmith-fs-core",
- "blocksmith-fs-hfsplus",
+ "blocksmith-fs-ext4",
  "blocksmith-io",
  "blocksmith-partition",
  "blocksmith-rebuilder",
@@ -497,6 +499,16 @@ dependencies = [
  "thiserror 2.0.21",
  "xts-mode",
  "zeroize",
+]
+
+[[package]]
+name = "blocksmith-engine"
+version = "0.1.0"
+dependencies = [
+ "blocksmith-fs-core",
+ "blocksmith-fs-ext4",
+ "blocksmith-fs-hfsplus",
+ "blocksmith-io",
 ]
 
 [[package]]
@@ -574,6 +586,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "blocksmith-crypto-layers",
+ "blocksmith-engine",
  "blocksmith-fs-core",
  "blocksmith-fs-hfsplus",
  "blocksmith-io",
@@ -648,6 +661,7 @@ name = "blocksmith-txwriter"
 version = "0.1.0"
 dependencies = [
  "blocksmith-fs-core",
+ "blocksmith-fs-ext4",
  "blocksmith-fs-hfsplus",
  "blocksmith-io",
  "libc",

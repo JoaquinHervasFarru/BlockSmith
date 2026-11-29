@@ -2,8 +2,7 @@
 //! sistema de archivos por firma. Solo HFS+/HFSX se analiza en esta fase; el resto
 //! se registra para mostrarlo con su estado.
 
-use blocksmith_fs_hfsplus::volume::volume_name;
-use blocksmith_fs_hfsplus::Volume;
+use blocksmith_engine::AnyVolume;
 use blocksmith_io::endian::le_u16;
 use blocksmith_io::{BlockDevice, IoResult, Slice};
 use blocksmith_partition::{detect, Hint, Scheme};
@@ -67,22 +66,29 @@ pub fn probe(dev: &dyn BlockDevice) -> IoResult<(Scheme, Vec<ProbedVolume>)> {
     let mut out = Vec::new();
     for (idx, start, len, part_name) in ranges {
         let slice = Slice::new(dev, start, len)?;
-        if let Some(vol) = Volume::open(&slice)? {
-            let vh = &vol.vh;
+        // Un ext4 con funciones que no sabemos tratar sale igualmente como ext4 (abajo).
+        if let Ok(Some(vol)) = AnyVolume::open(&slice) {
+            let v = vol.summary();
+            // fscrypt no envuelve el volumen: se informa, pero se puede leer sin clave.
+            let encryption = if v.fs_type == "ext4" {
+                blocksmith_crypto_layers::fscrypt::probe(&slice).ok().flatten()
+            } else {
+                None
+            };
             out.push(ProbedVolume {
                 partition_index: idx,
                 offset: start,
                 length: len,
-                fs_type: if vh.is_hfsx() { "hfsx" } else { "hfsplus" },
-                name: volume_name(&vol).or(part_name),
-                block_size: vh.block_size,
-                total_blocks: vh.total_blocks as u64,
-                free_blocks: vh.free_blocks as u64,
-                file_count: Some(vh.file_count),
-                folder_count: Some(vh.folder_count),
-                case_sensitive: vh.is_hfsx(),
-                journaled: vh.is_journaled(),
-                encryption: None,
+                fs_type: v.fs_type,
+                name: v.name.or(part_name),
+                block_size: v.block_size,
+                total_blocks: v.total_blocks,
+                free_blocks: v.free_blocks,
+                file_count: v.file_count,
+                folder_count: v.folder_count,
+                case_sensitive: v.case_sensitive,
+                journaled: v.journaled,
+                encryption,
             });
         } else if let Ok(Some(layer)) = blocksmith_crypto_layers::detect(&slice) {
             out.push(ProbedVolume {

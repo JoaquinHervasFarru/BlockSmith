@@ -6,9 +6,8 @@ use std::time::Instant;
 
 use anyhow::{bail, Context};
 use blocksmith_crypto_layers::{detect as detect_encryption, CryptoError, Layer, Secret, UnlockedLayer};
-use blocksmith_fs_core::{Progress, Severity};
-use blocksmith_fs_hfsplus::rebuild::plan_rebuild;
-use blocksmith_fs_hfsplus::{scan_volume, Volume};
+use blocksmith_engine::AnyVolume;
+use blocksmith_fs_core::{Progress, Severity, TreeEntry};
 use blocksmith_io::{open_image, BlockDevice, Slice};
 use blocksmith_partition::{detect, Hint, Scheme};
 use blocksmith_rebuilder::summary::change_label;
@@ -26,16 +25,16 @@ struct Cli {
 enum Cmd {
     /// Identifica formato de imagen, particiones y sistemas de archivos.
     Probe { path: PathBuf },
-    /// Escanea un volumen HFS+/HFSX y lista los hallazgos.
+    /// Escanea un volumen (HFS+/HFSX, ext2/3/4) y lista los hallazgos.
     Scan {
         path: PathBuf,
-        /// Índice de partición (por defecto, el primer volumen HFS+ encontrado).
+        /// Índice de partición (por defecto, el primer volumen reconocible).
         #[arg(long)]
         partition: Option<u32>,
         /// Salida en JSON.
         #[arg(long)]
         json: bool,
-        /// Muestra también el árbol de carpetas reconstruido a partir del catálogo.
+        /// Muestra también el árbol de carpetas tal como lo ve el análisis.
         #[arg(long)]
         tree: bool,
         /// Archivo con la contraseña o la clave de un volumen cifrado («-» = entrada estándar).
@@ -94,7 +93,7 @@ fn unlock(layer: &Layer, dev: &dyn BlockDevice, secret: &Secret, label: &str) ->
     })
 }
 
-/// Busca el primer volumen HFS+/HFSX (o el de la partición pedida), descifrándolo si
+/// Busca el primer volumen reconocible (o el de la partición pedida), descifrándolo si
 /// está cifrado y se ha dado la clave.
 fn choose_volume(dev: &dyn BlockDevice, partition: Option<u32>, secret: Option<&Secret>) -> anyhow::Result<Target> {
     let (_, vols, _) = candidate_volumes(dev)?;
@@ -103,7 +102,7 @@ fn choose_volume(dev: &dyn BlockDevice, partition: Option<u32>, secret: Option<&
             continue;
         }
         let slice = Slice::new(dev, start, len)?;
-        if Volume::open(&slice)?.is_some() {
+        if AnyVolume::open(&slice)?.is_some() {
             return Ok(Target { start, len, label, layer: None });
         }
         if let Some(layer) = detect_encryption(&slice)? {
@@ -112,13 +111,13 @@ fn choose_volume(dev: &dyn BlockDevice, partition: Option<u32>, secret: Option<&
                 bail!("{label} está cifrado con {scheme}: indica la contraseña o la clave con --key-file")
             };
             let unlocked = unlock(&layer, &slice, secret, &label)?;
-            if Volume::open(&unlocked.device(&slice))?.is_none() {
-                bail!("{label} se ha descifrado, pero no contiene un volumen HFS+/HFSX");
+            if AnyVolume::open(&unlocked.device(&slice))?.is_none() {
+                bail!("{label} se ha descifrado, pero no contiene un sistema de archivos soportado");
             }
             return Ok(Target { start, len, label: format!("{label} ({scheme})"), layer: Some((layer, unlocked)) });
         }
     }
-    bail!("no se encontró ningún volumen HFS+/HFSX")
+    bail!("no se encontró ningún volumen HFS+/HFSX ni ext2/3/4")
 }
 
 fn scheme_name(layer: &Layer) -> String {
@@ -210,16 +209,27 @@ fn main() -> anyhow::Result<()> {
                     }
                     continue;
                 }
-                let fs = match Volume::open(&slice)? {
-                    Some(v) => format!(
-                        "{}{} · bloques de {} B · {} bloques · {}",
-                        if v.vh.is_hfsx() { "HFSX" } else { "HFS+" },
-                        if v.wrapped { " (en wrapper HFS)" } else { "" },
-                        v.vh.block_size,
-                        v.vh.total_blocks,
-                        if v.vh.is_journaled() { "con journal" } else { "sin journal" }
-                    ),
-                    None => "sistema de archivos no reconocido en esta fase".into(),
+                let fs = match AnyVolume::open(&slice) {
+                    Ok(Some(v)) => {
+                        let s = v.summary();
+                        let kind = match &v {
+                            AnyVolume::Hfs(h) => format!(
+                                "{}{}",
+                                if s.fs_type == "hfsx" { "HFSX" } else { "HFS+" },
+                                if h.wrapped { " (en wrapper HFS)" } else { "" }
+                            ),
+                            AnyVolume::Ext4(e) => ext_flavour(&e.sb).into(),
+                        };
+                        format!(
+                            "{kind}{} · bloques de {} B · {} bloques · {}",
+                            s.name.map(|n| format!(" «{n}»")).unwrap_or_default(),
+                            s.block_size,
+                            s.total_blocks,
+                            if s.journaled { "con journal" } else { "sin journal" }
+                        )
+                    }
+                    Ok(None) => "sistema de archivos no reconocido en esta fase".into(),
+                    Err(e) => format!("no se puede tratar: {e}"),
                 };
                 println!("    - {label}: {} → {fs}", human(len));
             }
@@ -231,22 +241,29 @@ fn main() -> anyhow::Result<()> {
             let label = t.label.clone();
             let slice = Slice::new(dev.as_ref(), t.start, t.len)?;
             let plain = plain_view(&slice, &t);
-            let vol = Volume::open(plain.as_ref())?.expect("comprobado arriba");
+            let vol = AnyVolume::open(plain.as_ref())?.expect("comprobado arriba");
             if !json {
                 eprintln!("Escaneando {label} (solo lectura)…");
             }
             let t0 = Instant::now();
-            let scan = scan_volume(&vol, &mut CliProgress { quiet: json })?;
+            let scan = vol.scan(&mut CliProgress { quiet: json })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&scan.result)?);
+                println!("{}", serde_json::to_string_pretty(scan.result())?);
                 return Ok(());
             }
-            let r = &scan.result;
+            let r = scan.result();
             let s = &r.stats;
             println!();
             println!("Volumen «{}» · {:?}", r.info.name.as_deref().unwrap_or("?"), r.info.kind);
-            println!("  {} archivos · {} carpetas · catálogo de {} nodos ({} dañados) · {:.1} % de espacio sin usar en hojas",
-                s.files, s.folders, s.nodes_total, s.nodes_damaged, s.fragmentation_pct);
+            if matches!(vol, AnyVolume::Hfs(_)) {
+                println!("  {} archivos · {} carpetas · catálogo de {} nodos ({} dañados) · {:.1} % de espacio sin usar en hojas",
+                    s.files, s.folders, s.nodes_total, s.nodes_damaged, s.fragmentation_pct);
+            } else {
+                println!(
+                    "  {} archivos · {} carpetas · {} inodos en uso · {:.1} % de archivos fragmentados",
+                    s.files, s.folders, s.nodes_total, s.fragmentation_pct
+                );
+            }
             let count = |sev| r.findings.iter().filter(|f| f.severity == sev).count();
             println!(
                 "  Hallazgos: {} críticos · {} menores · {} cosméticos  ({:.2} s)",
@@ -271,7 +288,8 @@ fn main() -> anyhow::Result<()> {
             }
             if tree {
                 println!();
-                print_tree(&scan.catalog, 2, 0);
+                let (root, entries) = scan.tree();
+                print_tree(&entries, root);
             }
         }
         Cmd::Rebuild { path, out, partition, dry_run, all, key_file, plain_output } => {
@@ -284,13 +302,13 @@ fn main() -> anyhow::Result<()> {
             let (start, len, label) = (t.start, t.len, t.label.clone());
             let slice = Slice::new(dev.as_ref(), start, len)?;
             let plain = plain_view(&slice, &t);
-            let vol = Volume::open(plain.as_ref())?.expect("comprobado");
+            let vol = AnyVolume::open(plain.as_ref())?.expect("comprobado");
             eprintln!("Reconstruyendo {label} (el origen no se modifica)…");
             let mut progress = CliProgress { quiet: false };
-            let scan = scan_volume(&vol, &mut progress)?;
-            let before = scan.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).count();
+            let scan = vol.scan(&mut progress)?;
+            let before = scan.result().findings.iter().filter(|f| f.severity != Severity::Cosmetic).count();
             progress.phase("Plan de reconstrucción");
-            let plan = plan_rebuild(&vol, &scan)?;
+            let plan = vol.plan_rebuild(&scan)?;
             let sum = summarize(&plan);
             println!();
             println!(
@@ -358,14 +376,14 @@ fn main() -> anyhow::Result<()> {
                 }
                 _ => Box::new(&fslice),
             };
-            let fvol = Volume::open(fplain.as_ref())?.context("la imagen nueva no contiene un volumen HFS+")?;
-            let verify = scan_volume(&fvol, &mut CliProgress { quiet: true })?;
-            let remaining: Vec<_> =
-                verify.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();
+            let fvol = AnyVolume::open(fplain.as_ref())?.context("la imagen nueva no contiene el volumen")?;
+            let verify = fvol.scan(&mut CliProgress { quiet: true })?;
+            let vr = verify.result();
+            let remaining: Vec<_> = vr.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();
             if remaining.is_empty() {
                 println!(
                     "Verificación: ✓ la imagen reparada no tiene problemas ({} archivos, {} carpetas).",
-                    verify.result.stats.files, verify.result.stats.folders
+                    vr.stats.files, vr.stats.folders
                 );
             } else {
                 println!("Verificación: ✗ quedan {} problemas:", remaining.len());
@@ -379,27 +397,36 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_tree(cat: &blocksmith_fs_hfsplus::CatalogSnapshot, id: u32, depth: usize) {
-    use blocksmith_fs_hfsplus::unicode::from_hfs_name;
-    if let Some((k, _)) = cat.folders.get(&id) {
-        println!("{}{}/", "  ".repeat(depth), from_hfs_name(&k.name));
+/// ext2, ext3 o ext4 según las funciones activas.
+fn ext_flavour(sb: &blocksmith_fs_ext4::superblock::Superblock) -> &'static str {
+    use blocksmith_fs_ext4::superblock::{compat, incompat, ro_compat};
+    let ext4 = incompat::EXTENTS | incompat::BIT64 | incompat::FLEX_BG | incompat::INLINE_DATA;
+    if sb.feature_incompat & ext4 != 0 || sb.has_ro_compat(ro_compat::METADATA_CSUM | ro_compat::HUGE_FILE) {
+        "ext4"
+    } else if sb.has_compat(compat::HAS_JOURNAL) {
+        "ext3"
+    } else {
+        "ext2"
     }
-    let mut entries: Vec<(String, Option<u32>, u64)> = Vec::new();
-    for (cid, (k, _)) in &cat.folders {
-        if k.parent_id == id && *cid != id {
-            entries.push((from_hfs_name(&k.name), Some(*cid), 0));
+}
+
+fn print_tree(entries: &[TreeEntry], root: u64) {
+    let mut children: std::collections::HashMap<u64, Vec<&TreeEntry>> = std::collections::HashMap::new();
+    for e in entries.iter().filter(|e| e.id != root) {
+        children.entry(e.parent).or_default().push(e);
+    }
+    fn walk(children: &std::collections::HashMap<u64, Vec<&TreeEntry>>, id: u64, depth: usize) {
+        let mut list = children.get(&id).cloned().unwrap_or_default();
+        list.sort_by_key(|e| e.name.to_lowercase());
+        for e in list {
+            if e.is_folder {
+                println!("{}{}/", "  ".repeat(depth), e.name);
+                walk(children, e.id, depth + 1);
+            } else {
+                println!("{}{}  ({})", "  ".repeat(depth), e.name, human(e.size_bytes));
+            }
         }
     }
-    for (k, r) in cat.files.values() {
-        if k.parent_id == id {
-            entries.push((from_hfs_name(&k.name), None, r.data_fork.logical_size));
-        }
-    }
-    entries.sort_by_key(|e| e.0.to_lowercase());
-    for (name, folder, size) in entries {
-        match folder {
-            Some(cid) => print_tree(cat, cid, depth + 1),
-            None => println!("{}{name}  ({})", "  ".repeat(depth + 1), human(size)),
-        }
-    }
+    println!("/");
+    walk(&children, root, 1);
 }

@@ -352,6 +352,7 @@ export interface PreflightDto {
   rebuildId: number;
   target: string;
   volumeName: string | null;
+  fsType: string;
   mode: "in_process" | "helper" | "unavailable";
   checks: PreflightCheckDto[];
   canProceed: boolean;

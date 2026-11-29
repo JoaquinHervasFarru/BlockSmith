@@ -388,7 +388,12 @@ pub fn scan_volume(fs: &Ext4, progress: &mut dyn Progress) -> FsResult<Ext4Scan>
             for b in &map.meta {
                 claim(&mut used, *b, 1, number, &mut dup_blocks, &mut owner);
             }
-            if map.runs.len() > 1 {
+            // Fragmentado: algún tramo no empieza justo donde acaba el anterior (un
+            // archivo grande partido en varios extents contiguos no lo está).
+            if inode.is_reg()
+                && number >= sb.first_ino
+                && map.runs.windows(2).any(|w| w[1].physical != w[0].physical + w[0].len as u64)
+            {
                 fragmented += 1;
             }
             if inode.file_acl != 0 {

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use blocksmith_fs_core::Progress;
 use blocksmith_fs_hfsplus::fixtures::{apply_damage, build_volume, sample_tree, BuildOptions, Damage};
+use blocksmith_fs_hfsplus::Volume;
 
 use super::*;
 use crate::db::Database;
@@ -569,4 +570,99 @@ fn fscrypt_is_reported_without_locking_the_volume() {
     assert_eq!((v.fs_type.as_str(), v.encrypted), ("ext4", false));
     assert_eq!(v.encryption.as_ref().unwrap().scheme, "fscrypt");
     assert!(e.core.encryption_layers().unwrap().is_empty(), "no es una cabecera que reparar");
+}
+
+// ── F6: ext4 ───────────────────────────────────────────────────────────────
+
+fn tool_ok(cmd: &str, args: &[&str]) -> bool {
+    std::process::Command::new(cmd).args(args).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+/// ext4 creado por mkfs.ext4 con contenido y dañado con debugfs: una carpeta queda
+/// desconectada y un archivo con el contador de enlaces mal. `None` sin e2fsprogs.
+fn ext4_image(e: &Env, name: &str) -> Option<PathBuf> {
+    let src = e.dir.path().join(format!("{name}.src"));
+    for d in ["docs/viejos", "fotos"] {
+        std::fs::create_dir_all(src.join(d)).unwrap();
+    }
+    std::fs::write(src.join("leeme.txt"), "hola ext4").unwrap();
+    std::fs::write(src.join("docs/viejos/carta.txt"), "x".repeat(70_000)).unwrap();
+    std::fs::write(src.join("fotos/a.jpg"), vec![7u8; 9000]).unwrap();
+    let img = e.dir.path().join(name);
+    std::fs::File::create(&img).unwrap().set_len(24 << 20).unwrap();
+    let (src_s, img_s) = (src.to_str().unwrap(), img.to_str().unwrap());
+    if !tool_ok("mkfs.ext4", &["-q", "-F", "-L", "BSEXT4", "-d", src_s, img_s]) {
+        return None;
+    }
+    let script = e.dir.path().join(format!("{name}.debugfs"));
+    std::fs::write(&script, "unlink /docs/viejos\nsif /leeme.txt links_count 4\n").unwrap();
+    assert!(tool_ok("debugfs", &["-w", "-f", script.to_str().unwrap(), img_s]));
+    Some(img)
+}
+
+fn e2fsck_clean(path: &std::path::Path) -> bool {
+    tool_ok("e2fsck", &["-fn", path.to_str().unwrap()])
+}
+
+#[test]
+fn ext4_scan_plan_export_and_repair_in_place() {
+    let e = env();
+    let Some(path) = ext4_image(&e, "ext4.img") else { return };
+    if !tool_ok("e2fsck", &["-V"]) {
+        return;
+    }
+    assert!(!e2fsck_clean(&path), "el daño debe verlo también e2fsck");
+    let original = std::fs::read(&path).unwrap();
+    let v = e.core.open_image(&path).unwrap().volumes.remove(0);
+    assert_eq!((v.fs_type.as_str(), v.name.as_deref()), ("ext4", Some("BSEXT4")));
+    assert_eq!((v.capabilities.scan, v.capabilities.rebuild, v.capabilities.write_in_place), ("yes", "yes", "yes"));
+    assert!(v.journaled);
+
+    let sid = e.core.scan(v.id, &mut NullProgress).unwrap();
+    let codes: Vec<String> = e.core.findings(sid).unwrap().into_iter().map(|f| f.code).collect();
+    assert!(codes.iter().any(|c| c == "EXT4_DIR_DISCONNECTED"), "{codes:?}");
+    assert!(codes.iter().any(|c| c == "EXT4_LINK_COUNT"), "{codes:?}");
+    let root = e.core.tree_children("original", sid, None).unwrap();
+    let kids = e.core.tree_children("original", sid, Some(root[0].id)).unwrap();
+    assert!(kids.iter().any(|k| k.name == "leeme.txt"), "{kids:?}");
+
+    let rid = e.core.plan(sid, &mut NullProgress).unwrap();
+    let r = e.core.get_rebuild(rid).unwrap();
+    assert!(r.changes.iter().any(|c| c.change == "moved_to_recovered"), "{:?}", r.changes);
+    let rroot = e.core.tree_children("rebuilt", rid, None).unwrap();
+    let rkids = e.core.tree_children("rebuilt", rid, Some(rroot[0].id)).unwrap();
+    let lf = rkids.iter().find(|n| n.name == "lost+found").expect("lost+found");
+    assert!(e.core.tree_children("rebuilt", rid, Some(lf.id)).unwrap().iter().any(|n| n.is_folder));
+
+    // Exportación a imagen nueva: verificada por BlockSmith y por e2fsck.
+    let out = e.dir.path().join("ext4-reparada.img");
+    let res = e.core.export(rid, &out, false, &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    assert!(e2fsck_clean(&out));
+    assert!(std::fs::read(&path).unwrap() == original, "exportar no toca el origen");
+
+    // Escritura directa en el origen, con deshacer.
+    let pre = e.core.preflight(rid).unwrap();
+    assert!(pre.can_proceed, "{:#?}", pre.checks);
+    let res = e.core.repair_in_place(rid, "BSEXT4", &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    assert!(e2fsck_clean(&path));
+    assert!(std::fs::read(&path).unwrap() == std::fs::read(&out).unwrap(), "mismo resultado que la exportación");
+    let txs = e.core.transactions().unwrap();
+    e.core.rollback_tx(txs[0].id, false, &mut NullProgress).unwrap();
+    assert!(std::fs::read(&path).unwrap() == original);
+}
+
+#[test]
+fn ext4_pending_journal_blocks_the_rebuild() {
+    let e = env();
+    let Some(path) = ext4_image(&e, "pend.img") else { return };
+    // Marca el journal como pendiente de reproducir (needs_recovery).
+    assert!(tool_ok("debugfs", &["-w", "-R", "feature needs_recovery", path.to_str().unwrap()]));
+    let v = e.core.open_image(&path).unwrap().volumes.remove(0);
+    let sid = e.core.scan(v.id, &mut NullProgress).unwrap();
+    assert!(e.core.findings(sid).unwrap().iter().any(|f| f.code == "EXT4_JOURNAL_PENDING"));
+    assert_eq!(e.core.get_volume(v.id).unwrap().journal_state, "pending");
+    let err = e.core.plan(sid, &mut NullProgress).unwrap_err();
+    assert!(err.to_string().contains("journal"), "{err}");
 }

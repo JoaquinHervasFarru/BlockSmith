@@ -4,10 +4,10 @@ Verificación, recuperación y reconstrucción de directorios de disco para HFS+
 con capa de cifrado, monitorización S.M.A.R.T. y medio de arranque externo.
 
 Plan técnico aprobado: [`docs/BlockSmith-Plan-Tecnico-v3.pdf`](docs/BlockSmith-Plan-Tecnico-v3.pdf).
-Estado actual: **F6b completada** — además de analizar, reparar en una imagen nueva (F1–F3), vigilar la
-salud de los discos (F4) y reparar en el propio origen con copia de deshacer (F5), BlockSmith trabaja con
-**volúmenes cifrados** (LUKS1/LUKS2 y BitLocker): los desbloquea, los analiza y los repara sin tocar su
-cifrado, y repara sus cabeceras (vista 16).
+Estado actual: **F6 (ext4) completada** — además de analizar, reparar en una imagen nueva (F1–F3), vigilar
+la salud de los discos (F4), reparar en el propio origen con copia de deshacer (F5) y trabajar con
+**volúmenes cifrados** (LUKS1/LUKS2 y BitLocker, F6b), BlockSmith verifica y reconstruye **ext2, ext3 y
+ext4** con las mismas vistas, la misma CLI y la misma escritura directa que HFS+.
 
 [![CI](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/ci.yml/badge.svg)](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/ci.yml)
 [![HFS+ en macOS](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/macos-hfs.yml/badge.svg)](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/macos-hfs.yml)
@@ -51,7 +51,7 @@ Identificar una imagen desde la CLI:
 cargo run -p blocksmith-cli -- probe ruta/a/imagen.dmg
 ```
 
-Escanear un volumen HFS+ (solo lectura; `--json` para salida estructurada, `--tree` para ver el árbol):
+Escanear un volumen HFS+/HFSX o ext2/3/4 (solo lectura; `--json` para salida estructurada, `--tree` para ver el árbol):
 
 ```bash
 cargo run -p blocksmith-cli -- scan ruta/a/imagen.img
@@ -73,6 +73,29 @@ cargo run -p blocksmith-corruptor -- gen --out fixtures/hfsplus
 Los tests de `fs-hfsplus` validan las fixtures con `fsck.hfsplus` si está instalado
 (paquete `hfsprogs` en Debian/Ubuntu), como verificador independiente.
 
+## ext2, ext3 y ext4
+
+El análisis sigue las cinco fases clásicas de verificación de ext: (1) inodos, extents o bloques indirectos
+y bloques compartidos; (2) entradas de directorio, `.`/`..`, tipos y sumas de control; (3) conectividad del
+árbol; (4) contadores de enlaces; (5) mapas de bits y contadores de grupos y del superbloque. Comprueba las
+sumas de control de `metadata_csum` (superbloque, descriptores, inodos, extents, directorios, htree y mapas
+de bits) y la estructura de los índices htree.
+
+La reconstrucción repara en su sitio: quita entradas inválidas, rehace `.` y `..`, lleva a `lost+found`
+(como `#inodo`) las carpetas y archivos desconectados, da una copia propia a los bloques compartidos,
+convierte un índice htree dañado en un directorio lineal, corrige enlaces, `i_blocks`, la cadena de
+huérfanos, los mapas de bits y todos los contadores, con sus sumas de control.
+
+- Si el journal tiene transacciones pendientes, no se reconstruye: hay que montarlo o reproducirlo antes.
+- Funciones como `bigalloc` o `ea_inode` se analizan, pero limitan la reconstrucción y se avisa.
+- La escritura directa usa la misma copia de deshacer que HFS+. Como ext4 se repara en su sitio, un corte
+  durante la escritura puede dejar el volumen a medias hasta que se **revierta** o se **complete** desde
+  «Transacciones»; ambas operaciones están probadas cortando en cada escritura posible.
+
+Validación: `mkfs.ext4 -d` crea los volúmenes de prueba (ext2, ext3, ext4 con y sin `metadata_csum`,
+bloques de 1 KB, `inline_data`, sin extents), `debugfs` les aplica cada tipo de daño y `e2fsck -fn`, como
+programa externo, debe detectarlo y dar el resultado reparado por sano.
+
 ## Reparar en el propio origen
 
 Desde la comparación de una reconstrucción, «Reparar en el origen…» abre un asistente con comprobaciones
@@ -80,7 +103,7 @@ previas (no montado, no es el disco de arranque, journal limpio, salud del disco
 otro disco y espacio suficiente) y una confirmación escribiendo el nombre del volumen.
 
 - Antes de escribir se guarda una **copia de deshacer** con los bytes originales y nuevos de cada bloque.
-- Las estructuras nuevas van a espacio libre y la cabecera del volumen se actualiza al final: un corte
+- En HFS+, las estructuras nuevas van a espacio libre y la cabecera del volumen se actualiza al final: un corte
   antes deja la versión anterior intacta (probado cortando en cada escritura posible).
 - Al reabrir la app, una transacción interrumpida aparece en «Transacciones» para **revertirla** o
   **completarla**. También se puede deshacer una reparación terminada si el volumen no ha cambiado.
@@ -148,7 +171,7 @@ los discos reales por lecturas definidas en ese archivo.
 
 | Ruta | Contenido |
 |---|---|
-| `crates/` | Motor en Rust: io, partition, crypto-layers, smart, fs-core, fs-hfsplus, fs-apfs, fs-ntfs, fs-ext4, analyzer, rebuilder, txwriter, cli |
+| `crates/` | Motor en Rust: io, partition, crypto-layers, smart, fs-core, fs-hfsplus, fs-apfs, fs-ntfs, fs-ext4, engine (reparto por formato), analyzer, rebuilder, txwriter, cli |
 | `helper/` | Proceso privilegiado para la escritura directa |
 | `agent/` | Agente de salud de discos (servicio del sistema) |
 | `crates/store`, `crates/health` | Base de datos compartida y lógica de salud (reglas, recolector) |

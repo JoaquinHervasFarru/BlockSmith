@@ -68,10 +68,16 @@ export function SessionResults() {
 
       {finished && (
         <div className="stat-grid">
-          <StatTile label="Nodos del catálogo" value={s.catalogNodesTotal != null ? formatNumber(s.catalogNodesTotal) : "—"} />
-          <StatTile label="Nodos dañados" value={s.catalogNodesDamaged ?? "—"} hint={s.catalogNodesDamaged ? "Sus registros se intentan rescatar" : undefined} />
-          <StatTile label="Espacio sin usar en el directorio" value={s.fragmentationPct != null ? `${s.fragmentationPct.toLocaleString("es-ES", { maximumFractionDigits: 1 })} %` : "—"}
-            hint="La reconstrucción lo compacta" />
+          {s.fsType === "ext4" ? (<>
+            <StatTile label="Inodos en uso" value={s.catalogNodesTotal != null ? formatNumber(s.catalogNodesTotal) : "—"} />
+            <StatTile label="Inodos con bloques compartidos" value={s.catalogNodesDamaged ?? "—"} hint={s.catalogNodesDamaged ? "La reconstrucción les da una copia propia" : undefined} />
+            <StatTile label="Archivos fragmentados" value={s.fragmentationPct != null ? `${s.fragmentationPct.toLocaleString("es-ES", { maximumFractionDigits: 1 })} %` : "—"} />
+          </>) : (<>
+            <StatTile label="Nodos del catálogo" value={s.catalogNodesTotal != null ? formatNumber(s.catalogNodesTotal) : "—"} />
+            <StatTile label="Nodos dañados" value={s.catalogNodesDamaged ?? "—"} hint={s.catalogNodesDamaged ? "Sus registros se intentan rescatar" : undefined} />
+            <StatTile label="Espacio sin usar en el directorio" value={s.fragmentationPct != null ? `${s.fragmentationPct.toLocaleString("es-ES", { maximumFractionDigits: 1 })} %` : "—"}
+              hint="La reconstrucción lo compacta" />
+          </>)}
           <StatTile label="Archivos / carpetas" value={`${formatNumber(s.fileCount ?? 0)} / ${formatNumber(s.folderCount ?? 0)}`} />
         </div>
       )}

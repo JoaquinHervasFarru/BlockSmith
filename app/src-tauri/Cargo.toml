@@ -25,6 +25,7 @@ tauri-build = "2.6.3"
 
 [dependencies]
 blocksmith-crypto-layers = { version = "0.1.0", path = "../../crates/crypto-layers" }
+blocksmith-engine = { version = "0.1.0", path = "../../crates/engine" }
 blocksmith-fs-core = { version = "0.1.0", path = "../../crates/fs-core" }
 blocksmith-fs-hfsplus = { version = "0.1.0", path = "../../crates/fs-hfsplus" }
 blocksmith-health = { version = "0.1.0", path = "../../crates/health" }

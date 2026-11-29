@@ -20,6 +20,7 @@ sha2 = "0.10.9"
 thiserror = "2.0.21"
 
 [dev-dependencies]
+blocksmith-fs-ext4 = { path = "../fs-ext4" }
 blocksmith-fs-hfsplus = { path = "../fs-hfsplus" }
 blocksmith-io = { path = "../io" }
 tempfile = "3.27.0"

@@ -5,7 +5,8 @@
 #
 # 1. Navegador (Playwright + Chromium) contra la UI con el motor simulado: app/e2e/demo.js.
 # 2. App de escritorio real (Tauri + WebKitGTK vía tauri-driver) contra el motor real:
-#    real_app.py, real_health.py, real_repair.py y real_crypto.py (si hay cryptsetup),
+#    real_app.py, real_health.py, real_repair.py, real_ext4.py (si hay e2fsprogs) y
+#    real_crypto.py (si hay cryptsetup),
 #    cada una con su propia base de datos.
 #
 # Requisitos: la app compilada en modo debug (target/debug/blocksmith), las fixtures
@@ -93,6 +94,21 @@ run_real real_health BLOCKSMITH_HEALTH_REPLAY="$ROOT/app/e2e/replay-demo.json" -
 cp "$FIX/dañado-folder-record-lost.img" "$WORK/repair.img"
 run_real real_repair BLOCKSMITH_TX_FAIL_AFTER=2 -- \
   "$APP" "$WORK/repair.img" "$WORK/data-real_repair/dev.blocksmith.desktop/blocksmith.sqlite3" "$OUT/real_repair"
+
+# ext4 creado por mkfs.ext4 y dañado con debugfs: análisis, plan, reparación en el origen y deshacer.
+if command -v mkfs.ext4 >/dev/null && command -v debugfs >/dev/null; then
+  mkdir -p "$WORK/ext4-src/docs/viejos" "$WORK/ext4-src/fotos"
+  echo "hola ext4" >"$WORK/ext4-src/leeme.txt"
+  head -c 70000 /dev/zero | tr '\0' 'x' >"$WORK/ext4-src/docs/viejos/carta.txt"
+  head -c 9000 /dev/urandom >"$WORK/ext4-src/fotos/a.jpg"
+  truncate -s 24M "$WORK/ext4.img"
+  mkfs.ext4 -q -F -L BSEXT4 -d "$WORK/ext4-src" "$WORK/ext4.img"
+  printf 'unlink /docs/viejos\nsif /leeme.txt links_count 4\n' >"$WORK/ext4.debugfs"
+  debugfs -w -f "$WORK/ext4.debugfs" "$WORK/ext4.img" >/dev/null 2>&1
+  run_real real_ext4 -- "$APP" "$WORK/ext4.img" "$OUT/real_ext4"
+else
+  echo "e2fsprogs no está instalado: se omite real_ext4"
+fi
 
 # Volumen cifrado: HFS+ dañado cifrado con LUKS2 por cryptsetup (en frío, sin device-mapper).
 if command -v cryptsetup >/dev/null; then

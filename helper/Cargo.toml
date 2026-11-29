@@ -17,7 +17,7 @@ blocksmith-crypto-layers = { version = "0.1.0", path = "../crates/crypto-layers"
 anyhow = "1.0.104"
 base64 = "0.23.1"
 blocksmith-fs-core = { version = "0.1.0", path = "../crates/fs-core" }
-blocksmith-fs-hfsplus = { version = "0.1.0", path = "../crates/fs-hfsplus" }
+blocksmith-engine = { version = "0.1.0", path = "../crates/engine" }
 blocksmith-io = { version = "0.1.0", path = "../crates/io" }
 blocksmith-txwriter = { version = "0.1.0", path = "../crates/txwriter" }
 clap = { version = "4.5.61", features = ["derive"] }
@@ -29,4 +29,5 @@ sha2 = "0.10.9"
 libc = "0.2.191"
 
 [dev-dependencies]
+blocksmith-fs-hfsplus = { version = "0.1.0", path = "../crates/fs-hfsplus" }
 tempfile = "3.27.0"
