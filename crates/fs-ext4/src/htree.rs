@@ -1,1 +1,1 @@
-//! Índices de directorio htree.
+//! Funciones hash del índice htree (pendiente).
