@@ -114,3 +114,21 @@ pub fn walk_source(root: &Path, dir: &Path, out: &mut BTreeMap<String, (Node, u6
         }
     }
 }
+
+/// Aplica órdenes de debugfs (modo escritura) a una imagen.
+pub fn debugfs(img: &Path, cmds: &[String]) {
+    let script = img.with_extension("debugfs");
+    std::fs::write(&script, cmds.join("\n") + "\n").unwrap();
+    let o = Command::new("debugfs").arg("-w").arg("-f").arg(&script).arg(img).output().unwrap();
+    assert!(o.status.success(), "debugfs {cmds:?}: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// Inodo de una ruta según debugfs.
+pub fn inode_of(img: &Path, path: &str) -> u32 {
+    let o = Command::new("debugfs").arg("-R").arg(format!("stat {path}")).arg(img).output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout);
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|w| w.trim_end_matches(':').parse().ok())
+        .unwrap_or_else(|| panic!("{path}: {text}"))
+}

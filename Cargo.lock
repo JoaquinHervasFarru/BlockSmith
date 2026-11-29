@@ -526,6 +526,8 @@ dependencies = [
  "blocksmith-fs-core",
  "blocksmith-io",
  "crc32c",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

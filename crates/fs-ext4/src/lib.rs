@@ -1,6 +1,7 @@
 //! ext2, ext3 y ext4: lectura, verificación y reconstrucción (documentación del kernel
 //! Linux «ext4 Data Structures and Algorithms»).
 
+pub mod check;
 pub mod checksum;
 pub mod dir;
 pub mod extents;
