@@ -653,16 +653,100 @@ fn ext4_scan_plan_export_and_repair_in_place() {
     assert!(std::fs::read(&path).unwrap() == original);
 }
 
+/// Volumen dañado cuyo journal tiene pendiente la creación de `/nuevo/desde-journal.txt`:
+/// se hace la misma operación con debugfs en una copia y los bloques que cambian se
+/// escriben como transacciones en el journal del original. `None` sin e2fsprogs.
+fn ext4_with_pending_journal(e: &Env, name: &str) -> Option<(PathBuf, Vec<u8>)> {
+    let path = ext4_image(e, name)?;
+    let bs = 4096;
+    let copy = e.dir.path().join(format!("{name}.copia"));
+    std::fs::copy(&path, &copy).unwrap();
+    let content = b"solo existo en el journal\n".repeat(300);
+    let host = e.dir.path().join(format!("{name}.txt"));
+    std::fs::write(&host, &content).unwrap();
+    let script = e.dir.path().join(format!("{name}.mk"));
+    std::fs::write(&script, format!("mkdir /nuevo\nwrite {} /nuevo/desde-journal.txt\n", host.display())).unwrap();
+    assert!(tool_ok("debugfs", &["-w", "-f", script.to_str().unwrap(), copy.to_str().unwrap()]));
+    let (a, b) = (std::fs::read(&path).unwrap(), std::fs::read(&copy).unwrap());
+    // Todo lo que cambia salvo el superbloque (sus contadores no se registran en el journal).
+    let changed: Vec<usize> =
+        (1..a.len() / bs).filter(|i| a[i * bs..(i + 1) * bs] != b[i * bs..(i + 1) * bs]).collect();
+    assert!(changed.len() >= 4, "{changed:?}");
+    let blocks = e.dir.path().join(format!("{name}.bloques"));
+    std::fs::write(&blocks, changed.iter().flat_map(|i| b[i * bs..(i + 1) * bs].to_vec()).collect::<Vec<u8>>())
+        .unwrap();
+    let list = changed.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+    let j = e.dir.path().join(format!("{name}.jw"));
+    std::fs::write(&j, format!("jo -c\njw -b {list} {}\njc\n", blocks.display())).unwrap();
+    assert!(tool_ok("debugfs", &["-w", "-f", j.to_str().unwrap(), path.to_str().unwrap()]));
+    Some((path, content))
+}
+
+fn debugfs_cat(img: &std::path::Path, file: &str) -> Vec<u8> {
+    std::process::Command::new("debugfs")
+        .args(["-R", &format!("cat {file}"), img.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .stdout
+}
+
 #[test]
-fn ext4_pending_journal_blocks_the_rebuild() {
+fn ext4_pending_journal_is_replayed_on_a_copy() {
     let e = env();
-    let Some(path) = ext4_image(&e, "pend.img") else { return };
-    // Marca el journal como pendiente de reproducir (needs_recovery).
+    let Some((path, content)) = ext4_with_pending_journal(&e, "journal.img") else { return };
+    let original = std::fs::read(&path).unwrap();
+    assert!(debugfs_cat(&path, "/nuevo/desde-journal.txt").is_empty(), "antes de reproducir no existe");
+
+    let v = e.core.open_image(&path).unwrap().volumes.remove(0);
+    let sid = e.core.scan(v.id, &mut NullProgress).unwrap();
+    let findings = e.core.findings(sid).unwrap();
+    let pending = findings.iter().find(|f| f.code == "EXT4_JOURNAL_PENDING").expect("journal pendiente");
+    assert_eq!(pending.severity, "minor");
+    assert!(pending.message.contains("1 transacción sin aplicar"), "{}", pending.message);
+    assert!(findings.iter().any(|f| f.code == "EXT4_DIR_DISCONNECTED"), "el daño sigue a la vista");
+    assert_eq!(e.core.get_volume(v.id).unwrap().journal_state, "pending");
+    // El análisis ve lo que solo está en el journal.
+    let root = e.core.tree_children("original", sid, None).unwrap();
+    let kids = e.core.tree_children("original", sid, Some(root[0].id)).unwrap();
+    let nuevo = kids.iter().find(|k| k.name == "nuevo").expect("carpeta del journal");
+    assert_eq!(e.core.tree_children("original", sid, Some(nuevo.id)).unwrap()[0].name, "desde-journal.txt");
+
+    let rid = e.core.plan(sid, &mut NullProgress).unwrap();
+    let diff = e.core.diff(rid).unwrap();
+    assert_eq!(diff[0].change, "journal_replayed", "{diff:?}");
+    assert!(diff.iter().any(|d| d.change == "moved_to_recovered"));
+    assert!(std::fs::read(&path).unwrap() == original, "analizar y planificar no tocan el origen");
+
+    let out = e.dir.path().join("journal-reparada.img");
+    let res = e.core.export(rid, &out, false, &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    assert!(e2fsck_clean(&out));
+    assert_eq!(debugfs_cat(&out, "/nuevo/desde-journal.txt"), content);
+
+    let pre = e.core.preflight(rid).unwrap();
+    assert!(pre.can_proceed, "{:#?}", pre.checks);
+    assert!(pre.checks.iter().any(|c| c.id == "journal" && c.status == "ok"));
+    let res = e.core.repair_in_place(rid, "BSEXT4", &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    assert!(e2fsck_clean(&path));
+    assert_eq!(debugfs_cat(&path, "/nuevo/desde-journal.txt"), content);
+    let txs = e.core.transactions().unwrap();
+    e.core.rollback_tx(txs[0].id, false, &mut NullProgress).unwrap();
+    assert!(std::fs::read(&path).unwrap() == original);
+}
+
+#[test]
+fn ext4_recovery_flag_with_empty_journal_is_cleared() {
+    let e = env();
+    let Some(path) = ext4_image(&e, "flag.img") else { return };
     assert!(tool_ok("debugfs", &["-w", "-R", "feature needs_recovery", path.to_str().unwrap()]));
     let v = e.core.open_image(&path).unwrap().volumes.remove(0);
     let sid = e.core.scan(v.id, &mut NullProgress).unwrap();
-    assert!(e.core.findings(sid).unwrap().iter().any(|f| f.code == "EXT4_JOURNAL_PENDING"));
-    assert_eq!(e.core.get_volume(v.id).unwrap().journal_state, "pending");
-    let err = e.core.plan(sid, &mut NullProgress).unwrap_err();
-    assert!(err.to_string().contains("journal"), "{err}");
+    let f = e.core.findings(sid).unwrap();
+    assert!(f.iter().any(|f| f.code == "EXT4_JOURNAL_PENDING" && f.message.contains("vacío")), "{f:?}");
+    let rid = e.core.plan(sid, &mut NullProgress).unwrap();
+    assert_eq!(e.core.diff(rid).unwrap()[0].change, "journal_replayed");
+    let out = e.dir.path().join("flag-reparada.img");
+    assert!(e.core.export(rid, &out, false, &mut NullProgress).unwrap().verified);
+    assert!(e2fsck_clean(&out));
 }

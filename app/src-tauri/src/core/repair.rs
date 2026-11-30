@@ -366,7 +366,14 @@ impl Core {
                 format!("Montado en {}. Desmóntalo antes de reparar.", a.mounted_at.join(", ")),
             )
         });
-        checks.push(if vol.journal_state == "pending" {
+        checks.push(if vol.journal_state == "pending" && vol.fs_type == "ext4" {
+            check(
+                "journal",
+                "Journal sin transacciones pendientes",
+                "ok",
+                "El journal tiene transacciones pendientes: la reparación las aplica primero, tal como se calcularon sobre una copia.",
+            )
+        } else if vol.journal_state == "pending" {
             check(
                 "journal",
                 "Journal sin transacciones pendientes",
@@ -467,10 +474,8 @@ impl Core {
         progress.phase("Verificando el volumen");
         let loc = self.location(volume_id)?;
         let dev = self.volume_device(volume_id, &loc)?;
-        let vol = super::open_volume(dev.as_ref())?;
-        let scan = vol.scan(progress)?;
-        Ok(scan
-            .result()
+        let a = super::analyze_volume(dev.as_ref(), progress, false)?;
+        Ok(a.result
             .findings
             .iter()
             .filter(|f| f.severity != Severity::Cosmetic)

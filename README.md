@@ -86,7 +86,12 @@ La reconstrucción repara en su sitio: quita entradas inválidas, rehace `.` y `
 convierte un índice htree dañado en un directorio lineal, corrige enlaces, `i_blocks`, la cadena de
 huérfanos, los mapas de bits y todos los contadores, con sus sumas de control.
 
-- Si el journal tiene transacciones pendientes, no se reconstruye: hay que montarlo o reproducirlo antes.
+- **Journal pendiente** (el volumen no se desmontó limpiamente): BlockSmith aplica las transacciones
+  confirmadas sobre una copia en memoria, nunca sobre el origen, y analiza ese resultado; la reconstrucción
+  escribe esas transacciones junto con sus reparaciones, y aparecen en la lista de cambios como «Journal
+  aplicado». Respeta las revocaciones y las sumas v1, v2 y v3; descarta la transacción final sin confirmar
+  y no aplica los bloques con la suma incorrecta, como el kernel. El journal externo y `fast_commit` aún no
+  se reproducen: en ese caso hay que montar el volumen una vez en Linux.
 - Funciones como `bigalloc` o `ea_inode` se analizan, pero limitan la reconstrucción y se avisa.
 - La escritura directa usa la misma copia de deshacer que HFS+. Como ext4 se repara en su sitio, un corte
   durante la escritura puede dejar el volumen a medias hasta que se **revierta** o se **complete** desde
@@ -94,7 +99,10 @@ huérfanos, los mapas de bits y todos los contadores, con sus sumas de control.
 
 Validación: `mkfs.ext4 -d` crea los volúmenes de prueba (ext2, ext3, ext4 con y sin `metadata_csum`,
 bloques de 1 KB, `inline_data`, sin extents), `debugfs` les aplica cada tipo de daño y `e2fsck -fn`, como
-programa externo, debe detectarlo y dar el resultado reparado por sano.
+programa externo, debe detectarlo y dar el resultado reparado por sano. Para el journal, `debugfs` escribe
+transacciones reales y el resultado de BlockSmith debe coincidir bloque a bloque con el de
+`e2fsck -E journal_only`. `scripts/ext4_pending_journal.py <imagen>` deja pendiente en el journal la
+creación de un archivo, para probarlo a mano.
 
 ## Reparar en el propio origen
 

@@ -139,7 +139,7 @@ export interface Rebuild {
 
 export type DiffChange =
   | "recovered" | "moved_to_recovered" | "renamed" | "valence_fixed" | "dropped"
-  | "data_truncated" | "data_cloned" | "unchanged_flagged";
+  | "data_truncated" | "data_cloned" | "unchanged_flagged" | "journal_replayed";
 
 export interface DiffEntry {
   id: Id;

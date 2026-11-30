@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use blocksmith_engine::AnyVolume;
 use blocksmith_fs_core::{DiffChange, Finding, ObjectType, Progress, RebuildPlan, Severity};
 use blocksmith_io::{open_image, BlockDevice};
 use blocksmith_rebuilder::export_image;
@@ -95,6 +94,7 @@ pub fn change_str(c: DiffChange) -> &'static str {
         DiffChange::DataTruncated => "data_truncated",
         DiffChange::DataCloned => "data_cloned",
         DiffChange::UnchangedFlagged => "unchanged_flagged",
+        DiffChange::JournalReplayed => "journal_replayed",
     }
 }
 
@@ -144,8 +144,15 @@ fn capabilities(fs_type: &str) -> CapabilitiesDto {
 }
 
 /// Abre el volumen de la posición guardada, del formato que sea.
-pub(crate) fn open_volume(dev: &dyn BlockDevice) -> CoreResult<AnyVolume<'_>> {
-    AnyVolume::open(dev)?.ok_or_else(|| CoreError::Invalid("ya no hay un volumen reconocible en esa posición".into()))
+/// Analiza el volumen de la posición guardada, del formato que sea (con el journal de
+/// ext4 aplicado sobre una copia en memoria si está pendiente).
+pub(crate) fn analyze_volume(
+    dev: &dyn BlockDevice,
+    progress: &mut dyn Progress,
+    with_plan: bool,
+) -> CoreResult<blocksmith_engine::Analysis> {
+    blocksmith_engine::analyze(dev, progress, with_plan)?
+        .ok_or_else(|| CoreError::Invalid("ya no hay un volumen reconocible en esa posición".into()))
 }
 
 /// Progreso que además corta si se cancela (lo implementan los trabajos).
@@ -457,14 +464,12 @@ impl Core {
         progress: &mut dyn Progress,
     ) -> CoreResult<()> {
         let dev = self.volume_device(volume_id, loc)?;
-        let vol = open_volume(dev.as_ref())?;
-        let scan = vol.scan(progress)?;
-        let (root_id, entries) = scan.tree();
-        let snap = TreeSnapshot { root_id, entries };
+        let a = analyze_volume(dev.as_ref(), progress, false)?;
+        let snap = TreeSnapshot { root_id: a.root_id, entries: a.entries };
         let snap_path = self.session_tree_path(session_id);
         snap.save(&snap_path)?;
-        let r = scan.result();
-        let pending = scan.journal_pending();
+        let r = &a.result;
+        let pending = a.journal_pending;
         let mut conn = self.db.conn();
         let tx = conn.transaction()?;
         insert_findings(&tx, session_id, &r.findings)?;
@@ -564,10 +569,8 @@ impl Core {
     pub(crate) fn compute_plan(&self, volume_id: i64, progress: &mut dyn Progress) -> CoreResult<RebuildPlan> {
         let loc = self.location(volume_id)?;
         let dev = self.volume_device(volume_id, &loc)?;
-        let vol = open_volume(dev.as_ref())?;
-        let scan = vol.scan(progress)?;
-        progress.phase("Plan de reconstrucción");
-        Ok(vol.plan_rebuild(&scan)?)
+        let a = analyze_volume(dev.as_ref(), progress, true)?;
+        Ok(a.plan.expect("pedido"))
     }
 
     /// Calcula el plan de reconstrucción de una sesión y lo guarda. Devuelve el id.
@@ -795,11 +798,10 @@ impl Core {
             Some(layer) if encrypted && !plain_out => Box::new(layer.device(out_part)),
             _ => Box::new(out_part),
         };
-        let vol = AnyVolume::open(fixed.as_ref())?
+        let verify = blocksmith_engine::analyze(fixed.as_ref(), progress, false)?
             .ok_or_else(|| CoreError::Invalid("la imagen exportada no contiene el volumen".into()))?;
-        let verify = vol.scan(progress)?;
         let remaining: Vec<FindingDto> = verify
-            .result()
+            .result
             .findings
             .iter()
             .filter(|f| f.severity != Severity::Cosmetic)

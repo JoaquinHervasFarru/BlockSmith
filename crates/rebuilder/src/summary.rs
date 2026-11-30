@@ -18,13 +18,14 @@ pub struct DiffSummary {
 pub fn change_label(c: DiffChange) -> &'static str {
     match c {
         DiffChange::Recovered => "Recuperados",
-        DiffChange::MovedToRecovered => "Movidos a «Recovered Items»",
+        DiffChange::MovedToRecovered => "Movidos a recuperados",
         DiffChange::Renamed => "Renombrados",
         DiffChange::ValenceFixed => "Recuentos de carpeta corregidos",
         DiffChange::Dropped => "Descartados",
         DiffChange::DataTruncated => "Datos truncados",
         DiffChange::DataCloned => "Datos duplicados (bloques compartidos)",
         DiffChange::UnchangedFlagged => "Para revisar",
+        DiffChange::JournalReplayed => "Journal aplicado",
     }
 }
 

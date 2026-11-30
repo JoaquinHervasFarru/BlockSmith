@@ -509,6 +509,7 @@ dependencies = [
  "blocksmith-fs-ext4",
  "blocksmith-fs-hfsplus",
  "blocksmith-io",
+ "serde_json",
 ]
 
 [[package]]

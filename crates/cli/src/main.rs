@@ -241,21 +241,21 @@ fn main() -> anyhow::Result<()> {
             let label = t.label.clone();
             let slice = Slice::new(dev.as_ref(), t.start, t.len)?;
             let plain = plain_view(&slice, &t);
-            let vol = AnyVolume::open(plain.as_ref())?.expect("comprobado arriba");
             if !json {
                 eprintln!("Escaneando {label} (solo lectura)…");
             }
             let t0 = Instant::now();
-            let scan = vol.scan(&mut CliProgress { quiet: json })?;
+            let a = blocksmith_engine::analyze(plain.as_ref(), &mut CliProgress { quiet: json }, false)?
+                .expect("comprobado arriba");
             if json {
-                println!("{}", serde_json::to_string_pretty(scan.result())?);
+                println!("{}", serde_json::to_string_pretty(&a.result)?);
                 return Ok(());
             }
-            let r = scan.result();
+            let r = &a.result;
             let s = &r.stats;
             println!();
             println!("Volumen «{}» · {:?}", r.info.name.as_deref().unwrap_or("?"), r.info.kind);
-            if matches!(vol, AnyVolume::Hfs(_)) {
+            if a.summary.fs_type != "ext4" {
                 println!("  {} archivos · {} carpetas · catálogo de {} nodos ({} dañados) · {:.1} % de espacio sin usar en hojas",
                     s.files, s.folders, s.nodes_total, s.nodes_damaged, s.fragmentation_pct);
             } else {
@@ -288,8 +288,7 @@ fn main() -> anyhow::Result<()> {
             }
             if tree {
                 println!();
-                let (root, entries) = scan.tree();
-                print_tree(&entries, root);
+                print_tree(&a.entries, a.root_id);
             }
         }
         Cmd::Rebuild { path, out, partition, dry_run, all, key_file, plain_output } => {
@@ -302,13 +301,14 @@ fn main() -> anyhow::Result<()> {
             let (start, len, label) = (t.start, t.len, t.label.clone());
             let slice = Slice::new(dev.as_ref(), start, len)?;
             let plain = plain_view(&slice, &t);
-            let vol = AnyVolume::open(plain.as_ref())?.expect("comprobado");
             eprintln!("Reconstruyendo {label} (el origen no se modifica)…");
             let mut progress = CliProgress { quiet: false };
-            let scan = vol.scan(&mut progress)?;
-            let before = scan.result().findings.iter().filter(|f| f.severity != Severity::Cosmetic).count();
-            progress.phase("Plan de reconstrucción");
-            let plan = vol.plan_rebuild(&scan)?;
+            let a = blocksmith_engine::analyze(plain.as_ref(), &mut progress, true)?.expect("comprobado");
+            let before = a.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).count();
+            if let Some(j) = &a.journal {
+                eprintln!("  · Journal: {} pendiente(s), aplicada(s) sobre una copia en memoria", j.transactions);
+            }
+            let plan = a.plan.expect("pedido");
             let sum = summarize(&plan);
             println!();
             println!(
@@ -376,9 +376,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 _ => Box::new(&fslice),
             };
-            let fvol = AnyVolume::open(fplain.as_ref())?.context("la imagen nueva no contiene el volumen")?;
-            let verify = fvol.scan(&mut CliProgress { quiet: true })?;
-            let vr = verify.result();
+            let verify = blocksmith_engine::analyze(fplain.as_ref(), &mut CliProgress { quiet: true }, false)?
+                .context("la imagen nueva no contiene el volumen")?;
+            let vr = &verify.result;
             let remaining: Vec<_> = vr.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();
             if remaining.is_empty() {
                 println!(

@@ -157,14 +157,15 @@ fn verify_volume(target: &Path, base: u64, len: u64) -> anyhow::Result<(bool, Ve
     let slice = Slice::new(dev.as_ref(), base, len)?;
     // Un volumen cifrado no se puede verificar aquí: el helper no recibe nunca la clave.
     // Lo verifica la app, que es quien la tiene, al recibir el resultado.
-    let vol = AnyVolume::open(&slice).ok().flatten();
-    if vol.is_none() && blocksmith_crypto_layers::detect(&slice).ok().flatten().is_some() {
+    if AnyVolume::open(&slice).ok().flatten().is_none()
+        && blocksmith_crypto_layers::detect(&slice).ok().flatten().is_some()
+    {
         return Ok((false, vec![]));
     }
-    let vol = vol.context("el destino ya no contiene un volumen reconocible")?;
-    let scan = vol.scan(&mut Quiet)?;
+    let a = blocksmith_engine::analyze(&slice, &mut Quiet, false)?
+        .context("el destino ya no contiene un volumen reconocible")?;
     let codes: Vec<String> =
-        scan.result().findings.iter().filter(|f| f.severity != Severity::Cosmetic).map(|f| f.code.clone()).collect();
+        a.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).map(|f| f.code.clone()).collect();
     Ok((codes.is_empty(), codes))
 }
 

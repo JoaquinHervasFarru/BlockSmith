@@ -45,6 +45,8 @@ pub enum DiffChange {
     DataCloned,
     /// Sin cambios en el directorio, pero el usuario debería revisarlo.
     UnchangedFlagged,
+    /// Transacciones pendientes del journal aplicadas como parte de la reconstrucción.
+    JournalReplayed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -28,12 +28,13 @@ fn severity_label(s: &str) -> &'static str {
 pub fn change_label(c: &str) -> &'static str {
     match c {
         "recovered" => "Recuperado",
-        "moved_to_recovered" => "Movido a «Recovered Items»",
+        "moved_to_recovered" => "Movido a recuperados",
         "renamed" => "Renombrado",
         "valence_fixed" => "Recuento corregido",
         "dropped" => "Descartado",
         "data_truncated" => "Datos truncados",
         "data_cloned" => "Datos duplicados",
+        "journal_replayed" => "Journal aplicado",
         _ => "Para revisar",
     }
 }

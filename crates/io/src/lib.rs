@@ -8,12 +8,14 @@ mod device;
 pub mod endian;
 mod error;
 mod memory;
+mod overlay;
 mod raw;
 pub mod udif;
 
 pub use device::DeviceInfo;
 pub use error::{IoError, IoResult};
 pub use memory::MemoryDevice;
+pub use overlay::Overlay;
 pub use raw::RawImage;
 pub use udif::UdifImage;
 

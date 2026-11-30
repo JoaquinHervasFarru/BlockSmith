@@ -154,7 +154,7 @@ fn insert_entry(b: &mut [u8], csum: bool, ino_n: u32, name: &[u8], ft: u8) -> bo
 pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
     if scan.journal_pending {
         return Err(FsError::Unsupported(
-            "el journal tiene transacciones sin aplicar: monta el volumen una vez en Linux o aplícalas sobre una copia",
+            "el journal tiene transacciones sin aplicar que no se pueden reproducir: monta el volumen una vez en Linux",
         ));
     }
     if !scan.unsupported.is_empty() {

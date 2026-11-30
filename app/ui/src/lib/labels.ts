@@ -22,7 +22,7 @@ export const schemeLabel: Record<EncryptionScheme, string> = {
 export const changeLabel: Record<DiffChange, string> = {
   recovered: "Recuperado", moved_to_recovered: "A recuperados", renamed: "Nombre normalizado",
   valence_fixed: "Recuento corregido", dropped: "Descartado",
-  data_truncated: "Datos truncados", data_cloned: "Datos duplicados", unchanged_flagged: "Sin cambios · revisar",
+  data_truncated: "Datos truncados", data_cloned: "Datos duplicados", unchanged_flagged: "Sin cambios · revisar", journal_replayed: "Journal aplicado",
 };
 
 export const sessionStatusLabel: Record<string, string> = {

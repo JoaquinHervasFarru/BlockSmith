@@ -2,7 +2,8 @@
 en el origen verificada por e2fsck y deshacer hasta la imagen original exacta.
 
 La imagen la prepara ci-e2e-linux.sh con mkfs.ext4 y la daña con debugfs (una carpeta
-desconectada y un contador de enlaces incorrecto); el volumen se llama BSEXT4.
+desconectada y un contador de enlaces incorrecto); además deja pendiente en el journal la
+creación de /nuevo/desde-journal.txt. El volumen se llama BSEXT4.
 Uso: python3 real_ext4.py <app> <imagen> <carpeta-capturas>"""
 import base64, hashlib, json, subprocess, sys, time, urllib.request
 
@@ -12,6 +13,7 @@ ELEM = "element-6066-11e4-a52e-4f735466cecf"
 sha = lambda: hashlib.sha256(open(IMAGE, "rb").read()).hexdigest()
 ORIGINAL = sha()
 e2fsck_ok = lambda: subprocess.run(["e2fsck", "-fn", IMAGE], capture_output=True).returncode == 0
+journal_file = lambda: subprocess.run(["debugfs", "-R", "cat /nuevo/desde-journal.txt", IMAGE], capture_output=True).stdout
 
 def req(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
@@ -50,6 +52,7 @@ def type_(xpath, text):
 
 try:
     assert not e2fsck_ok(), "e2fsck debe ver el daño de partida"
+    assert not journal_file(), "el archivo del journal aún no existe"
     wait(lambda: has("Imágenes de disco"), "inicio")
     vol = req("POST", f"{S}/execute/async", {"script": """const cb = arguments[arguments.length - 1];
         window.__TAURI_INTERNALS__.invoke('open_image', { path: arguments[0] }).then(s => cb(s.volumes[0].id)).catch(e => cb('ERR ' + e));""", "args": [IMAGE]})
@@ -61,12 +64,13 @@ try:
     click("//button[contains(., 'Analizar volumen')]", "analizar")
     wait(lambda: "/sesion/" in js("return location.hash"), "análisis")
     wait(lambda: has("EXT4_DIR_DISCONNECTED") and has("EXT4_LINK_COUNT"), "hallazgos de ext4")
+    assert has("EXT4_JOURNAL_PENDING") and has("aplicada sobre una copia"), "journal pendiente"
     assert has("Inodos en uso"), "estadísticas propias de ext4"
     shot("02-resultados")
 
     click("//button[contains(., 'Planificar reconstrucción')]", "planificar")
     wait(lambda: js("return /#\\/reconstruccion\\/\\d+$/.test(location.hash)"), "plan")
-    wait(lambda: has("lost+found"), "árbol reconstruido con lost+found")
+    wait(lambda: has("lost+found") and has("Journal aplicado"), "árbol reconstruido y journal aplicado")
     time.sleep(0.8)
     shot("03-comparacion")
 
@@ -80,6 +84,8 @@ try:
     shot("05-reparado")
     assert e2fsck_ok(), "e2fsck da el volumen reparado por sano"
     print("✓ e2fsck -fn: el volumen reparado está limpio")
+    assert journal_file().startswith(b"solo existo en el journal"), "el archivo del journal se escribió"
+    print("✓ el archivo que solo estaba en el journal está en el volumen")
 
     js("location.hash = '#/transacciones'")
     click("//button[contains(., 'Deshacer')]", "deshacer")

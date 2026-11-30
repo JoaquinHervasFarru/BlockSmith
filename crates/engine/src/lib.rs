@@ -134,3 +134,237 @@ impl AnyScan {
         }
     }
 }
+
+// ── Análisis completo (con el journal de ext4 aplicado sobre una copia) ──────
+
+use blocksmith_fs_core::{BlockWrite, DiffChange, DiffEntry, Finding, ObjectType, Severity, WritePhase};
+use blocksmith_fs_ext4::jbd2::{plan_replay, Replay};
+use blocksmith_io::Overlay;
+
+/// Transacciones del journal aplicadas sobre la copia en memoria.
+#[derive(Debug, Clone)]
+pub struct JournalReplay {
+    pub transactions: u32,
+    pub first_transaction: u32,
+    pub blocks_replayed: u64,
+    pub blocks_revoked: u64,
+    pub bad_block_checksums: Vec<u64>,
+    pub discarded_uncommitted: bool,
+    pub wiped_without_replay: bool,
+}
+
+impl From<&Replay> for JournalReplay {
+    fn from(r: &Replay) -> Self {
+        Self {
+            transactions: r.transactions,
+            first_transaction: r.first_transaction,
+            blocks_replayed: r.blocks_replayed,
+            blocks_revoked: r.blocks_revoked,
+            bad_block_checksums: r.bad_block_checksums.clone(),
+            discarded_uncommitted: r.discarded_uncommitted,
+            wiped_without_replay: r.wiped_without_replay,
+        }
+    }
+}
+
+/// Resultado de [`analyze`]: todo con datos propios, sin préstamos del dispositivo.
+pub struct Analysis {
+    pub summary: VolumeSummary,
+    pub result: ScanResult,
+    pub root_id: u64,
+    pub entries: Vec<TreeEntry>,
+    /// El volumen, tal como está en el disco, tiene el journal pendiente.
+    pub journal_pending: bool,
+    /// Si se ha aplicado el journal sobre la copia, qué se ha aplicado.
+    pub journal: Option<JournalReplay>,
+    /// Plan de reconstrucción (si se pidió), con el journal incluido.
+    pub plan: Option<RebuildPlan>,
+}
+
+fn finding(code: &str, severity: Severity, message: String, details: serde_json::Value) -> Finding {
+    Finding {
+        code: code.into(),
+        severity,
+        object_type: ObjectType::Header,
+        object_id: None,
+        node_number: None,
+        path: None,
+        message,
+        details,
+    }
+}
+
+/// Analiza el volumen que empieza en `dev` y, si se pide, calcula su plan de
+/// reconstrucción. Un ext4 con el journal pendiente se analiza con las transacciones
+/// confirmadas aplicadas sobre una copia en memoria (nunca sobre el origen), y el plan
+/// incluye esas escrituras. `Ok(None)` si no hay un sistema de archivos soportado.
+pub fn analyze(dev: &dyn BlockDevice, progress: &mut dyn Progress, with_plan: bool) -> FsResult<Option<Analysis>> {
+    let Some(vol) = AnyVolume::open(dev)? else { return Ok(None) };
+    let summary = vol.summary();
+    let replay = match &vol {
+        AnyVolume::Ext4(fs) => {
+            progress.phase("Journal");
+            Some(plan_replay(fs))
+        }
+        AnyVolume::Hfs(_) => None,
+    };
+    match replay {
+        Some(Ok(Some(replay))) => {
+            let bs = summary.block_size as u64;
+            let overlay = Overlay::new(dev, replay.blocks.iter().map(|(b, d)| (b * bs, d.clone())));
+            let fs = Ext4::open(&overlay)
+                .map_err(|e| FsError::Invalid(format!("ext4 con el journal aplicado: {e}")))?
+                .ok_or_else(|| FsError::Invalid("el journal aplicado deja el superbloque ilegible".into()))?;
+            let applied = AnyVolume::Ext4(Box::new(fs));
+            let scan = applied.scan(progress)?;
+            let plan = if with_plan {
+                progress.phase("Plan de reconstrucción");
+                let mut plan = applied.plan_rebuild(&scan)?;
+                merge_replay(&replay, bs, &mut plan);
+                Some(plan)
+            } else {
+                None
+            };
+            let (root_id, entries) = scan.tree();
+            let mut result = scan.result().clone();
+            let info = JournalReplay::from(&replay);
+            result.findings.retain(|f| f.code != "EXT4_JOURNAL_PENDING");
+            result.findings.insert(0, replay_finding(&info));
+            if !info.bad_block_checksums.is_empty() {
+                result.findings.insert(
+                    1,
+                    finding(
+                        "EXT4_JOURNAL_BLOCK_CHECKSUM",
+                        Severity::Critical,
+                        format!(
+                            "{} bloques del journal tienen la suma de control incorrecta y no se aplican; su contenido \
+                             en el volumen puede estar desfasado",
+                            info.bad_block_checksums.len()
+                        ),
+                        serde_json::json!({ "blocks": info.bad_block_checksums }),
+                    ),
+                );
+            }
+            Ok(Some(Analysis { summary, result, root_id, entries, journal_pending: true, journal: Some(info), plan }))
+        }
+        other => {
+            let scan = vol.scan(progress)?;
+            let journal_pending = scan.journal_pending();
+            let mut result = scan.result().clone();
+            if let Some(Err(why)) = &other {
+                if let Some(f) = result.findings.iter_mut().find(|f| f.code == "EXT4_JOURNAL_PENDING") {
+                    f.severity = Severity::Critical;
+                    f.message = format!("{}. No se puede aplicar: {why}", f.message);
+                }
+            }
+            let plan = if with_plan {
+                progress.phase("Plan de reconstrucción");
+                Some(vol.plan_rebuild(&scan)?)
+            } else {
+                None
+            };
+            let (root_id, entries) = scan.tree();
+            Ok(Some(Analysis { summary, result, root_id, entries, journal_pending, journal: None, plan }))
+        }
+    }
+}
+
+/// «1 transacción», «3 transacciones».
+fn transactions(n: u32) -> String {
+    if n == 1 {
+        "1 transacción".into()
+    } else {
+        format!("{n} transacciones")
+    }
+}
+
+fn replay_finding(j: &JournalReplay) -> Finding {
+    let message = if j.wiped_without_replay {
+        "El journal tenía datos sin la marca de recuperación: se descartan, como al montar el volumen".to_string()
+    } else if j.transactions == 0 {
+        "El volumen está marcado con el journal pendiente, pero el journal está vacío: solo hay que quitar la marca"
+            .to_string()
+    } else {
+        format!(
+            "El journal tiene {} sin aplicar (el volumen no se desmontó limpiamente). El análisis la{} tiene en \
+             cuenta, aplicada{} sobre una copia en memoria, y la reconstrucción la{} escribe",
+            transactions(j.transactions),
+            if j.transactions == 1 { "" } else { "s" },
+            if j.transactions == 1 { "" } else { "s" },
+            if j.transactions == 1 { "" } else { "s" }
+        )
+    };
+    finding(
+        "EXT4_JOURNAL_PENDING",
+        Severity::Minor,
+        message,
+        serde_json::json!({
+            "transactions": j.transactions,
+            "first_transaction": j.first_transaction,
+            "blocks": j.blocks_replayed,
+            "revoked": j.blocks_revoked,
+            "discarded_uncommitted": j.discarded_uncommitted,
+        }),
+    )
+}
+
+/// Añade al plan las escrituras del journal que el propio plan no cubre ya (las del
+/// plan se calcularon sobre la copia con el journal aplicado, así que mandan), sin
+/// solapes entre escrituras, y una entrada en la lista de cambios.
+fn merge_replay(replay: &Replay, bs: u64, plan: &mut RebuildPlan) {
+    let mut covered: Vec<(u64, u64)> = plan.writes.iter().map(|w| (w.offset, w.offset + w.data.len() as u64)).collect();
+    covered.sort_unstable();
+    let mut writes = Vec::new();
+    let mut bytes = 0u64;
+    for (blk, data) in &replay.blocks {
+        let (s, e) = (blk * bs, blk * bs + data.len() as u64);
+        let mut pos = s;
+        for &(cs, ce) in covered.iter().filter(|(cs, ce)| *cs < e && *ce > s) {
+            if cs > pos {
+                writes.push((pos, cs, *blk));
+            }
+            pos = pos.max(ce);
+        }
+        if pos < e {
+            writes.push((pos, e, *blk));
+        }
+    }
+    let new: Vec<BlockWrite> = writes
+        .into_iter()
+        .map(|(ps, pe, blk)| {
+            let d = &replay.blocks[&blk];
+            bytes += pe - ps;
+            BlockWrite {
+                offset: ps,
+                data: d[(ps - blk * bs) as usize..(pe - blk * bs) as usize].to_vec(),
+                phase: WritePhase::Data,
+                label: format!("journal: bloque {blk}"),
+            }
+        })
+        .collect();
+    plan.writes.splice(0..0, new);
+    let j = JournalReplay::from(replay);
+    let note = if j.wiped_without_replay {
+        "Journal vaciado sin aplicar sus datos (no estaba marcado como pendiente)".to_string()
+    } else {
+        format!(
+            "{} del journal ({} bloques, {} revocados){}",
+            transactions(j.transactions),
+            j.blocks_replayed,
+            j.blocks_revoked,
+            if j.discarded_uncommitted { "; la última, sin confirmar, se descarta" } else { "" }
+        )
+    };
+    plan.diff.insert(
+        0,
+        DiffEntry {
+            object_id: blocksmith_fs_ext4::inode::ino::JOURNAL as u64,
+            change: DiffChange::JournalReplayed,
+            old_path: Some("(journal)".into()),
+            new_path: Some("(journal)".into()),
+            is_folder: false,
+            size_bytes: bytes,
+            note: Some(note),
+        },
+    );
+}

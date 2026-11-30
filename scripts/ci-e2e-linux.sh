@@ -95,7 +95,8 @@ cp "$FIX/dañado-folder-record-lost.img" "$WORK/repair.img"
 run_real real_repair BLOCKSMITH_TX_FAIL_AFTER=2 -- \
   "$APP" "$WORK/repair.img" "$WORK/data-real_repair/dev.blocksmith.desktop/blocksmith.sqlite3" "$OUT/real_repair"
 
-# ext4 creado por mkfs.ext4 y dañado con debugfs: análisis, plan, reparación en el origen y deshacer.
+# ext4 creado por mkfs.ext4, dañado con debugfs y con el journal pendiente: análisis, plan,
+# reparación en el origen y deshacer.
 if command -v mkfs.ext4 >/dev/null && command -v debugfs >/dev/null; then
   mkdir -p "$WORK/ext4-src/docs/viejos" "$WORK/ext4-src/fotos"
   echo "hola ext4" >"$WORK/ext4-src/leeme.txt"
@@ -105,6 +106,8 @@ if command -v mkfs.ext4 >/dev/null && command -v debugfs >/dev/null; then
   mkfs.ext4 -q -F -L BSEXT4 -d "$WORK/ext4-src" "$WORK/ext4.img"
   printf 'unlink /docs/viejos\nsif /leeme.txt links_count 4\n' >"$WORK/ext4.debugfs"
   debugfs -w -f "$WORK/ext4.debugfs" "$WORK/ext4.img" >/dev/null 2>&1
+  # Y un archivo que solo existe en el journal, pendiente de aplicar.
+  python3 "$ROOT/scripts/ext4_pending_journal.py" "$WORK/ext4.img" /nuevo/desde-journal.txt
   run_real real_ext4 -- "$APP" "$WORK/ext4.img" "$OUT/real_ext4"
 else
   echo "e2fsprogs no está instalado: se omite real_ext4"

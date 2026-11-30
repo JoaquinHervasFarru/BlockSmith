@@ -17,6 +17,7 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_health.sql"),
     include_str!("../migrations/0003_transactions.sql"),
     include_str!("../migrations/0004_encryption.sql"),
+    include_str!("../migrations/0005_journal_replay.sql"),
 ];
 
 /// Identificador de la app (igual que en tauri.conf.json): define la carpeta de datos.
@@ -145,6 +146,40 @@ mod tests {
             INSERT INTO rebuilds (session_id, status, target, started_at) VALUES (1, 'planned', 'in_place', 't');
             INSERT INTO write_transactions (rebuild_id, device_path, status, undo_log_path, blocks_total, started_at, helper_version, mode)
               VALUES (1, '/x', 'rolled_back', '/u1', 3, 't', '0', 'in_process'), (1, '/x', 'finalized', '/u2', 3, 't', '0', 'helper');").unwrap();
+    }
+
+    /// 0005 rehace `diff_entries` conservando sus filas y admite 'journal_replayed'.
+    #[test]
+    fn upgrade_to_v5_keeps_diff_entries() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for sql in &MIGRATIONS[..4] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.pragma_update(None, "user_version", 4).unwrap();
+        c.execute_batch(
+            "INSERT INTO sources (kind, path, size_bytes, added_at) VALUES ('raw_image', '/x', 1, 't');
+            INSERT INTO volumes (source_id, fs_type) VALUES (1, 'ext4');
+            INSERT INTO sessions (volume_id, status, started_at, app_version) VALUES (1, 'scanned', 't', '0');
+            INSERT INTO rebuilds (session_id, status, target, started_at) VALUES (1, 'planned', 'new_image', 't');
+            INSERT INTO diff_entries (rebuild_id, cnid, change, item_type) VALUES (1, 12, 'valence_fixed', 'file');",
+        )
+        .unwrap();
+        let db = Database::init(c).unwrap();
+        let c = db.conn();
+        let n = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM diff_entries WHERE change = 'valence_fixed'"), 1);
+        c.execute(
+            "INSERT INTO diff_entries (rebuild_id, cnid, change, item_type) VALUES (1, 8, 'journal_replayed', 'file')",
+            [],
+        )
+        .unwrap();
+        assert!(c
+            .execute("INSERT INTO diff_entries (rebuild_id, cnid, change, item_type) VALUES (1, 8, 'otro', 'file')", [])
+            .is_err());
+        assert_eq!(n("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_diff_rebuild_change'"), 1);
+        c.execute("DELETE FROM rebuilds", []).unwrap();
+        assert_eq!(n("SELECT COUNT(*) FROM diff_entries"), 0, "las claves foráneas siguen activas");
     }
 
     /// Rehacer `volumes` (migración 0004) no borra en cascada lo que depende de él.
