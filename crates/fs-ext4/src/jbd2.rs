@@ -167,6 +167,23 @@ pub struct Replay {
     /// El journal tenía datos sin la marca de recuperación: se vacía sin aplicarlos,
     /// igual que hace el kernel al montar.
     pub wiped_without_replay: bool,
+    /// Bloques del superbloque del journal y del volumen: al escribir la reproducción
+    /// van los últimos, para que un corte a mitad deje el journal todavía pendiente.
+    pub journal_super_block: u64,
+    pub super_block: u64,
+}
+
+impl Replay {
+    /// Bloques en el orden seguro de escritura: los reproducidos y, al final, el
+    /// superbloque del journal vaciado y el del volumen sin la marca.
+    pub fn ordered(&self) -> impl Iterator<Item = (u64, &Vec<u8>)> {
+        let last = [self.journal_super_block, self.super_block];
+        self.blocks
+            .iter()
+            .filter(move |(b, _)| !last.contains(b))
+            .chain(last.into_iter().filter_map(move |b| self.blocks.get_key_value(&b)))
+            .map(|(b, d)| (*b, d))
+    }
 }
 
 /// Una transacción tal como aparece en el registro.
@@ -206,8 +223,16 @@ impl Log<'_, '_> {
     }
 }
 
-/// Calcula la reproducción del journal interno. `Ok(None)` si no hay nada pendiente.
-pub fn plan_replay(fs: &Ext4) -> Result<Option<Replay>, String> {
+/// Journal interno abierto: mapa de bloques, bloque del superbloque y su contenido.
+struct Opened {
+    runs: Vec<Run>,
+    jsb_phys: u64,
+    jraw: Vec<u8>,
+    js: JournalSuper,
+}
+
+/// `Ok(None)` si el volumen no tiene journal.
+fn open_journal(fs: &Ext4) -> Result<Option<Opened>, String> {
     let sb = &fs.sb;
     if !sb.has_compat(crate::superblock::compat::HAS_JOURNAL) {
         return Ok(None);
@@ -224,6 +249,13 @@ pub fn plan_replay(fs: &Ext4) -> Result<Option<Replay>, String> {
         map.runs.iter().find(|r| r.logical == 0).map(|r| r.physical).ok_or("falta el superbloque del journal")?;
     let jraw = fs.block(jsb_phys)?;
     let js = parse(&jraw).ok_or("el superbloque del journal no es válido")?;
+    Ok(Some(Opened { runs: map.runs, jsb_phys, jraw, js }))
+}
+
+/// Calcula la reproducción del journal interno. `Ok(None)` si no hay nada pendiente.
+pub fn plan_replay(fs: &Ext4) -> Result<Option<Replay>, String> {
+    let sb = &fs.sb;
+    let Some(Opened { runs, jsb_phys, jraw, js }) = open_journal(fs)? else { return Ok(None) };
     let needs_recovery = sb.has_incompat(incompat::RECOVER);
     if !needs_recovery && js.start == 0 {
         return Ok(None);
@@ -245,8 +277,8 @@ pub fn plan_replay(fs: &Ext4) -> Result<Option<Replay>, String> {
         return Err("la geometría del journal no es válida".into());
     }
 
-    let mut out = Replay { first_transaction: js.sequence, ..Default::default() };
-    let log = Log { fs, runs: map.runs.clone(), last: js.max_len, js: js.clone() };
+    let mut out = Replay { first_transaction: js.sequence, journal_super_block: jsb_phys, ..Default::default() };
+    let log = Log { fs, runs, last: js.max_len, js: js.clone() };
     let mut end_seq = js.sequence;
     if js.start != 0 && !needs_recovery {
         // Datos sin la marca: el kernel vacía el journal sin aplicarlos.
@@ -271,6 +303,7 @@ pub fn plan_replay(fs: &Ext4) -> Result<Option<Replay>, String> {
     // Superbloque del volumen (el reproducido, si el journal lo traía) sin la marca.
     let bs = sb.block_size as u64;
     let sb_block = SB_OFFSET / bs;
+    out.super_block = sb_block;
     let within = (SB_OFFSET % bs) as usize;
     let mut blk = match out.blocks.get(&sb_block) {
         Some(b) => b.clone(),
@@ -422,4 +455,226 @@ fn apply(log: &Log, txns: &[Txn], out: &mut Replay) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// ── Escritura de la reparación como una transacción del journal ─────────────
+
+use blocksmith_fs_core::{BlockWrite, WritePhase};
+
+use crate::superblock::SIZE as SB_SIZE;
+
+fn header(b: &mut [u8], kind: u32, seq: u32) {
+    b[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+    b[4..8].copy_from_slice(&kind.to_be_bytes());
+    b[8..12].copy_from_slice(&seq.to_be_bytes());
+}
+
+/// Superbloque del volumen (1024 bytes) con la marca de recuperación puesta o quitada y
+/// su suma al día.
+fn with_recover(sb: &[u8], on: bool) -> Vec<u8> {
+    let mut b = sb[..SB_SIZE].to_vec();
+    let mut inc = u32::from_le_bytes(b[0x60..0x64].try_into().expect("4"));
+    if on {
+        inc |= incompat::RECOVER;
+    } else {
+        inc &= !incompat::RECOVER;
+    }
+    b[0x60..0x64].copy_from_slice(&inc.to_le_bytes());
+    if u32::from_le_bytes(b[0x64..0x68].try_into().expect("4")) & crate::superblock::ro_compat::METADATA_CSUM != 0 {
+        let c = crc32c(!0, &b[..0x3FC]);
+        b[0x3FC..0x400].copy_from_slice(&c.to_le_bytes());
+    }
+    b
+}
+
+/// Convierte las escrituras de una reconstrucción en una transacción del journal del
+/// propio volumen, como hace ext4: lo que va a espacio libre (fase `Data`) se escribe
+/// directamente; los metadatos se copian primero al journal, una sola escritura del
+/// superbloque del journal confirma la transacción (fase `Commit`) y después se escriben
+/// en su sitio y se vacía el journal (fase `Finalize`). Un corte antes de confirmar deja
+/// el volumen como estaba; después, montarlo (o analizarlo con BlockSmith, o e2fsck)
+/// aplica la transacción completa.
+///
+/// `Err` (con el motivo) si no se puede: sin journal, journal pendiente o externo,
+/// funciones desconocidas o una transacción que no cabe. Entonces se escribe directo.
+pub fn journaled(fs: &Ext4, writes: &[BlockWrite]) -> Result<Vec<BlockWrite>, String> {
+    let Some(Opened { runs, jsb_phys, jraw, js }) = open_journal(fs)? else {
+        return Err("el volumen no tiene journal".into());
+    };
+    if fs.sb.has_incompat(incompat::RECOVER) || js.start != 0 {
+        return Err("el journal tiene transacciones pendientes".into());
+    }
+    if js.block_size != fs.sb.block_size || js.first == 0 || js.first >= js.max_len {
+        return Err("la geometría del journal no es válida".into());
+    }
+    if js.feature_incompat & !feature::INCOMPAT_KNOWN & !feature::INCOMPAT_FAST_COMMIT != 0 {
+        return Err("funciones del journal desconocidas".into());
+    }
+    if js.version == 2 && js.csum_v23() && js.checksum != super_checksum(&jraw) {
+        return Err("la suma del superbloque del journal no coincide".into());
+    }
+    let bs = fs.sb.block_size as u64;
+    let sb_block = SB_OFFSET / bs;
+    let within = (SB_OFFSET % bs) as usize;
+
+    // Imagen completa de cada bloque de metadatos tal como debe quedar.
+    let mut images: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+    for w in writes.iter().filter(|w| w.phase != WritePhase::Data) {
+        let (s, e) = (w.offset, w.offset + w.data.len() as u64);
+        for b in s / bs..e.div_ceil(bs) {
+            let img = match images.entry(b) {
+                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => v.insert(fs.block(b)?),
+            };
+            let (ps, pe) = (s.max(b * bs), e.min((b + 1) * bs));
+            img[(ps - b * bs) as usize..(pe - b * bs) as usize]
+                .copy_from_slice(&w.data[(ps - s) as usize..(pe - s) as usize]);
+        }
+    }
+    if images.is_empty() {
+        return Ok(writes.to_vec());
+    }
+    let sb_now = fs.block(sb_block)?[within..within + SB_SIZE].to_vec();
+    // Superbloque final dentro de la transacción: con la marca puesta (quien la aplica la quita).
+    let sb_final = match images.get_mut(&sb_block) {
+        Some(img) => {
+            let on = with_recover(&img[within..within + SB_SIZE], true);
+            img[within..within + SB_SIZE].copy_from_slice(&on);
+            with_recover(&on, false)
+        }
+        None => with_recover(&sb_now, false),
+    };
+
+    // Registro: descriptores con etiquetas, copias de los bloques y confirmación.
+    let csum = js.csum_v23();
+    let v3 = js.has(feature::INCOMPAT_CSUM_V3);
+    let bit64 = js.has(feature::INCOMPAT_64BIT);
+    let v1 = !csum && js.feature_compat & feature::COMPAT_CHECKSUM != 0;
+    let tag_bytes = js.tag_bytes();
+    let space = bs as usize - if csum { 4 } else { 0 };
+    let per_desc = (space - 12 - 16) / tag_bytes;
+    if !bit64 && images.keys().any(|b| *b > u32::MAX as u64) {
+        return Err("el journal no admite bloques de 64 bits".into());
+    }
+    let last = if js.has(feature::INCOMPAT_FAST_COMMIT) {
+        let fc = be_u32(&jraw, 0x54);
+        js.max_len.saturating_sub(if fc == 0 { 256 } else { fc })
+    } else {
+        js.max_len
+    };
+    let n = images.len();
+    let needed = n + n.div_ceil(per_desc) + 1;
+    if needed as u64 > (last - js.first) as u64 {
+        return Err(format!("la reparación necesita {needed} bloques del journal y caben {}", last - js.first));
+    }
+    let seq = js.sequence;
+    let seed = js.csum_seed();
+    let mut log: Vec<Vec<u8>> = Vec::new();
+    let mut v1_sum = !0u32;
+    let list: Vec<(&u64, &Vec<u8>)> = images.iter().collect();
+    for chunk in list.chunks(per_desc) {
+        let mut desc = vec![0u8; bs as usize];
+        header(&mut desc, block_type::DESCRIPTOR, seq);
+        let mut off = 12;
+        let mut copies = Vec::new();
+        for (i, (blk, img)) in chunk.iter().enumerate() {
+            let mut copy = (*img).clone();
+            let mut flags = 0u32;
+            if be_u32(&copy, 0) == MAGIC {
+                copy[..4].fill(0);
+                flags |= tag_flag::ESCAPE;
+            }
+            if i > 0 {
+                flags |= tag_flag::SAME_UUID;
+            }
+            if i + 1 == chunk.len() {
+                flags |= tag_flag::LAST_TAG;
+            }
+            let c = crc32c(crc32c(seed, &seq.to_be_bytes()), &copy);
+            desc[off..off + 4].copy_from_slice(&(**blk as u32).to_be_bytes());
+            if v3 {
+                desc[off + 4..off + 8].copy_from_slice(&flags.to_be_bytes());
+                if bit64 {
+                    desc[off + 8..off + 12].copy_from_slice(&((**blk >> 32) as u32).to_be_bytes());
+                }
+                desc[off + 12..off + 16].copy_from_slice(&c.to_be_bytes());
+            } else {
+                if csum {
+                    desc[off + 4..off + 6].copy_from_slice(&(c as u16).to_be_bytes());
+                }
+                desc[off + 6..off + 8].copy_from_slice(&(flags as u16).to_be_bytes());
+                if bit64 {
+                    desc[off + 8..off + 12].copy_from_slice(&((**blk >> 32) as u32).to_be_bytes());
+                }
+            }
+            off += tag_bytes;
+            if i == 0 {
+                desc[off..off + 16].copy_from_slice(&js.uuid);
+                off += 16;
+            }
+            copies.push(copy);
+        }
+        if csum {
+            let c = crc32c(seed, &desc);
+            let n = desc.len();
+            desc[n - 4..].copy_from_slice(&c.to_be_bytes());
+        }
+        if v1 {
+            v1_sum = crc32_be(v1_sum, &desc);
+            for c in &copies {
+                v1_sum = crc32_be(v1_sum, c);
+            }
+        }
+        log.push(desc);
+        log.extend(copies);
+    }
+    let mut commit = vec![0u8; bs as usize];
+    header(&mut commit, block_type::COMMIT, seq);
+    if v1 {
+        commit[0xC] = 1;
+        commit[0xD] = 4;
+        commit[0x10..0x14].copy_from_slice(&v1_sum.to_be_bytes());
+    }
+    if csum {
+        let c = crc32c(seed, &commit);
+        commit[0x10..0x14].copy_from_slice(&c.to_be_bytes());
+    }
+    log.push(commit);
+
+    let phys = |l: u64| {
+        runs.iter()
+            .find(|r| l >= r.logical && l < r.logical + r.len as u64)
+            .map(|r| r.physical + (l - r.logical))
+            .ok_or_else(|| format!("el bloque {l} del journal no está asignado"))
+    };
+    let jsb = |start: u32, sequence: u32| {
+        let mut j = jraw.clone();
+        j[0x18..0x1C].copy_from_slice(&sequence.to_be_bytes());
+        j[0x1C..0x20].copy_from_slice(&start.to_be_bytes());
+        if js.version == 2 && csum {
+            let c = super_checksum(&j);
+            j[0xFC..0x100].copy_from_slice(&c.to_be_bytes());
+        }
+        j
+    };
+    let w = |offset: u64, data: Vec<u8>, phase: WritePhase, label: String| BlockWrite { offset, data, phase, label };
+
+    let mut out = Vec::with_capacity(writes.len() + log.len() + n + 4);
+    out.push(w(SB_OFFSET, with_recover(&sb_now, true), WritePhase::Data, "superbloque: journal en uso".into()));
+    out.extend(writes.iter().filter(|w| w.phase == WritePhase::Data).cloned());
+    for (i, b) in log.into_iter().enumerate() {
+        out.push(w(phys(js.first as u64 + i as u64)? * bs, b, WritePhase::Data, format!("journal: registro {i}")));
+    }
+    out.push(w(jsb_phys * bs, jsb(js.first, seq), WritePhase::Commit, "journal: transacción confirmada".into()));
+    for (blk, img) in images {
+        let label = writes
+            .iter()
+            .find(|x| x.phase != WritePhase::Data && x.offset / bs <= blk && blk * bs < x.offset + x.data.len() as u64)
+            .map(|x| x.label.clone())
+            .unwrap_or_default();
+        out.push(w(blk * bs, img, WritePhase::Finalize, label));
+    }
+    out.push(w(jsb_phys * bs, jsb(0, seq.wrapping_add(1)), WritePhase::Finalize, "journal: vacío".into()));
+    out.push(w(SB_OFFSET, sb_final, WritePhase::Finalize, "superbloque".into()));
+    Ok(out)
 }

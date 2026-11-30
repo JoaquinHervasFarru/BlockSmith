@@ -171,3 +171,126 @@ fn replay_matches_e2fsck() {
         assert!(r.discarded_uncommitted, "{name}: lo que queda tras lo aplicado no se confirma");
     }
 }
+
+/// La reparación se escribe como una transacción del journal: si se corta justo después
+/// de confirmarla, `e2fsck` (con el mismo código de recuperación que el kernel) la aplica
+/// y el resultado es, bloque a bloque, el de la reparación completa.
+#[test]
+fn repair_transaction_is_replayed_by_e2fsck() {
+    use blocksmith_fs_core::WritePhase;
+    use blocksmith_fs_ext4::check::scan_volume;
+    use blocksmith_fs_ext4::rebuild::plan_rebuild;
+
+    if !common::has("debugfs") || !common::has("e2fsck") || !common::has("mkfs.ext4") {
+        eprintln!("sin e2fsprogs: se omite");
+        return;
+    }
+    struct Quiet;
+    impl blocksmith_fs_core::Progress for Quiet {
+        fn phase(&mut self, _: &str) {}
+        fn advance(&mut self, _: u64, _: u64) {}
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = common::source_tree(dir.path());
+    // (nombre, tipo, opciones de mkfs, opciones de «jo» para fijar las sumas del journal)
+    let variants: &[(&str, &str, &[&str], Option<&str>)] = &[
+        ("ext4", "ext4", &[], None),
+        ("ext4-csum3", "ext4", &[], Some("-c")),
+        ("ext4-csum2", "ext4", &[], Some("-c -v 2")),
+        ("ext4-1k", "ext4", &["-b", "1024"], Some("-c")),
+        ("ext4-32bit", "ext4", &["-O", "^64bit"], None),
+        ("ext3", "ext3", &[], None),
+        ("ext3-csum1", "ext3", &[], Some("-c")),
+    ];
+    for (name, kind, opts, jo) in variants {
+        let img = common::mkfs(dir.path(), name, kind, opts, &src, "24M");
+        let img_s = img.to_str().unwrap();
+        if let Some(jo) = jo {
+            // Activa las sumas del journal (y deja el journal vacío y sin la marca).
+            let s = dir.path().join(format!("{name}.jo"));
+            std::fs::write(&s, format!("jo {jo}\njc\n")).unwrap();
+            assert!(run("debugfs", &["-w", "-f", s.to_str().unwrap(), img_s]).0);
+            run("e2fsck", &["-fy", "-E", "journal_only", img_s]);
+        }
+        let s = dir.path().join(format!("{name}.daño"));
+        std::fs::write(&s, "unlink /a/b\nsif /corto.txt links_count 5\n").unwrap();
+        assert!(run("debugfs", &["-w", "-f", s.to_str().unwrap(), img_s]).0);
+        let features = run("dumpe2fs", &["-h", img_s]).1;
+        let features = features.lines().find(|l| l.starts_with("Journal features")).unwrap_or("").to_string();
+
+        let orig = std::fs::read(&img).unwrap();
+        let dev = MemoryDevice::new(orig.clone());
+        let fs = Ext4::open(&dev).unwrap().unwrap();
+        let plan = plan_rebuild(&fs, &scan_volume(&fs, &mut Quiet).unwrap()).unwrap();
+        let writes: Vec<_> = plan.ordered_writes().collect();
+        let commit = writes.iter().position(|w| w.phase == WritePhase::Commit).expect("transacción del journal");
+        assert_eq!(
+            writes.iter().filter(|w| w.phase == WritePhase::Commit).count(),
+            1,
+            "un único punto de confirmación"
+        );
+        let apply = |upto: usize| {
+            let mut v = orig.clone();
+            for w in &writes[..upto] {
+                v[w.offset as usize..w.offset as usize + w.data.len()].copy_from_slice(&w.data);
+            }
+            v
+        };
+        let full = apply(writes.len());
+        let full_p = dir.path().join(format!("{name}-completo.img"));
+        std::fs::write(&full_p, &full).unwrap();
+        let (ok, out) = common::e2fsck_ok(&full_p);
+        assert!(ok, "{name}: la reparación completa no está sana\n{out}");
+
+        // Corte justo antes de confirmar: el volumen sigue como estaba (journal vacío).
+        let before = apply(commit);
+        let bdev = MemoryDevice::new(before.clone());
+        let bfs = Ext4::open(&bdev).unwrap().unwrap();
+        let r = plan_replay(&bfs).unwrap().expect("solo la marca");
+        assert_eq!(r.transactions, 0, "{name}: antes de confirmar no hay nada que aplicar");
+
+        // Corte justo después de confirmar: e2fsck aplica la transacción.
+        let cut = dir.path().join(format!("{name}-cortado.img"));
+        std::fs::write(&cut, apply(commit + 1)).unwrap();
+        let logdump = run("debugfs", &["-R", "logdump", cut.to_str().unwrap()]).1;
+        // Sin -f: solo la recuperación del journal, sin las comprobaciones posteriores.
+        let (_, fsck) = run("e2fsck", &["-y", "-E", "journal_only", cut.to_str().unwrap()]);
+        let mut theirs = std::fs::read(&cut).unwrap();
+        // Y BlockSmith también.
+        let cdev = MemoryDevice::new(apply(commit + 1));
+        let cfs = Ext4::open(&cdev).unwrap().unwrap();
+        let rr = plan_replay(&cfs).unwrap().expect("transacción pendiente");
+        assert_eq!((rr.transactions, rr.bad_block_checksums.len()), (1, 0), "{name}\n{logdump}");
+        let mut ours = apply(commit + 1);
+        for (b, d) in &rr.blocks {
+            let o = *b as usize * fs.sb.block_size as usize;
+            ours[o..o + d.len()].copy_from_slice(d);
+        }
+        let mut full = full;
+        // Se ignoran las estadísticas y horas que pone e2fsck y la secuencia del journal
+        // (e2fsck y el kernel la adelantan uno más que el vaciado normal).
+        let bs = fs.sb.block_size as usize;
+        let (_, bm) = run("debugfs", &["-R", "bmap <8> 0", img_s]);
+        let j: usize = bm.lines().filter_map(|x| x.trim().parse().ok()).next_back().expect("bmap");
+        for v in [&mut ours, &mut theirs, &mut full] {
+            for r in [0x30..0x34, 0x40..0x44, 0x178..0x180, 0x3FC..0x400] {
+                v[1024 + r.start..1024 + r.end].fill(0);
+            }
+            v[j * bs + 0x18..j * bs + 0x1C].fill(0);
+            v[j * bs + 0xFC..j * bs + 0x100].fill(0);
+        }
+        let diff = |a: &[u8], b: &[u8]| -> Vec<usize> {
+            (0..a.len() / bs).filter(|i| a[i * bs..(i + 1) * bs] != b[i * bs..(i + 1) * bs]).collect()
+        };
+        eprintln!("{name} ({features}): {} escrituras, confirmación en la {commit}", writes.len());
+        assert!(diff(&ours, &full).is_empty(), "{name}: BlockSmith difiere en {:?}", diff(&ours, &full));
+        assert!(
+            diff(&theirs, &full).is_empty(),
+            "{name}: e2fsck difiere en {:?}\n{fsck}\n{logdump}",
+            diff(&theirs, &full)
+        );
+    }
+}

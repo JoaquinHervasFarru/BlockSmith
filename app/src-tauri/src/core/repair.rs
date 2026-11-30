@@ -42,6 +42,7 @@ pub struct PreflightDto {
     pub target: String,
     pub volume_name: Option<String>,
     pub fs_type: String,
+    pub journaled: bool,
     /// in_process | helper | unavailable
     pub mode: &'static str,
     pub checks: Vec<PreflightCheck>,
@@ -441,6 +442,7 @@ impl Core {
             target: loc.path,
             volume_name: session.volume_name,
             fs_type: session.fs_type,
+            journaled: vol.journaled,
             mode,
             checks,
             can_proceed,

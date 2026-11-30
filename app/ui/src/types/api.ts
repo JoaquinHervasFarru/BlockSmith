@@ -353,6 +353,7 @@ export interface PreflightDto {
   target: string;
   volumeName: string | null;
   fsType: string;
+  journaled: boolean;
   mode: "in_process" | "helper" | "unavailable";
   checks: PreflightCheckDto[];
   canProceed: boolean;

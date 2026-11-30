@@ -251,10 +251,17 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
     for d in &moved_dirs {
         parent_final.insert(*d, lf.unwrap_or(ino::ROOT));
     }
+    // Bloques con el «..» de las carpetas que se mueven: sin journal se escriben antes que
+    // la entrada nueva en lost+found, para que un corte entre ambas deje la carpeta aún
+    // desconectada (como estaba) y no colgando de un padre que no la reconoce.
+    let mut early: BTreeSet<u64> = BTreeSet::new();
     for (d, (logical, offset)) in &scan.dotdot_at {
         let want = *parent_final.get(d).unwrap_or(&ino::ROOT);
         if scan.dotdot.get(d) != Some(&want) && scan.inodes.contains_key(d) {
             let p = phys(dir_map(*d)?, *logical).ok_or_else(|| err("bloque de carpeta sin ubicación"))?;
+            if moved_dirs.contains(d) {
+                early.insert(p);
+            }
             w.get(p, WritePhase::Commit, "carpeta")?[*offset..offset + 4].copy_from_slice(&want.to_le_bytes());
             dirty_dirs.insert((*d, p));
         }
@@ -706,6 +713,12 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
         });
     }
     debug_assert!(writes.iter().all(|w| w.offset != SB_OFFSET || w.data.len() == SB_SIZE));
+    writes.sort_by_key(|w| (w.phase, !early.contains(&(w.offset / bs))));
+    // Con journal, los metadatos van primero en una transacción del journal (un corte deja
+    // la versión vieja o, al montar, la nueva); si no se puede, se escriben directamente.
+    if let Ok(j) = crate::jbd2::journaled(fs, &writes) {
+        writes = j;
+    }
 
     // Árbol resultante para la vista previa.
     let dropped: BTreeSet<(u32, u32)> = scan

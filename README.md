@@ -93,9 +93,18 @@ huérfanos, los mapas de bits y todos los contadores, con sus sumas de control.
   y no aplica los bloques con la suma incorrecta, como el kernel. El journal externo y `fast_commit` aún no
   se reproducen: en ese caso hay que montar el volumen una vez en Linux.
 - Funciones como `bigalloc` o `ea_inode` se analizan, pero limitan la reconstrucción y se avisa.
-- La escritura directa usa la misma copia de deshacer que HFS+. Como ext4 se repara en su sitio, un corte
-  durante la escritura puede dejar el volumen a medias hasta que se **revierta** o se **complete** desde
-  «Transacciones»; ambas operaciones están probadas cortando en cada escritura posible.
+- La escritura directa usa la misma copia de deshacer que HFS+ y, si el volumen tiene journal, escribe la
+  reparación como lo hace ext4: los metadatos se copian primero a una **transacción del journal** que se
+  confirma con una sola escritura, y solo después se escriben en su sitio. Un corte antes de confirmar deja
+  la versión anterior; después, montar el volumen (o analizarlo con BlockSmith, o `e2fsck`) aplica la
+  transacción entera. Sin journal (ext2) se escribe directamente, en un orden que evita estados
+  incoherentes. En todos los casos, «Transacciones» permite además **revertir** o **completar**.
+- Probado cortando en cada escritura posible (corte limpio y a mitad de sector) en ext2, ext3, ext4 y un
+  ext4 con el journal pendiente: tras la recuperación normal, el único estado peor que el de partida es
+  partir en dos la última escritura del superbloque en discos con sectores de 512 bytes (con
+  `metadata_csum`), que deja su suma desfasada y `e2fsck` corrige recalculándola. Si la reparación cortada
+  justo después de confirmar se le da a `e2fsck`, el resultado es idéntico, bloque a bloque, al de la
+  reparación completa.
 
 Validación: `mkfs.ext4 -d` crea los volúmenes de prueba (ext2, ext3, ext4 con y sin `metadata_csum`,
 bloques de 1 KB, `inline_data`, sin extents), `debugfs` les aplica cada tipo de daño y `e2fsck -fn`, como

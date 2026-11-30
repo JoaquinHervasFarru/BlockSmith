@@ -530,7 +530,7 @@ export const mockBackend: Backend = {
       { id: "undo", label: "Copia de deshacer en otro disco", status: "warn", detail: "La copia se guarda en el mismo disco que la imagen: protege ante cortes, pero no ante un fallo de ese disco." },
     ];
     return {
-      rebuildId, target: r.sourcePath, volumeName: r.volumeName, fsType: "hfsplus", mode: "in_process", checks,
+      rebuildId, target: r.sourcePath, volumeName: r.volumeName, fsType: "hfsplus", journaled: true, mode: "in_process", checks,
       canProceed: checks.every((c) => c.status !== "block"), undoDir: "/home/usuario/.local/share/dev.blocksmith.desktop/undo",
     };
   },

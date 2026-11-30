@@ -661,6 +661,7 @@ dependencies = [
 name = "blocksmith-txwriter"
 version = "0.1.0"
 dependencies = [
+ "blocksmith-engine",
  "blocksmith-fs-core",
  "blocksmith-fs-ext4",
  "blocksmith-fs-hfsplus",

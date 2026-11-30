@@ -308,35 +308,20 @@ fn replay_finding(j: &JournalReplay) -> Finding {
     )
 }
 
-/// Añade al plan las escrituras del journal que el propio plan no cubre ya (las del
-/// plan se calcularon sobre la copia con el journal aplicado, así que mandan), sin
-/// solapes entre escrituras, y una entrada en la lista de cambios.
+/// Añade al principio del plan todas las escrituras de la reproducción del journal, en
+/// orden seguro (los superbloques del journal y del volumen, los últimos), aunque el plan
+/// vuelva a escribir después alguno de esos bloques: así el contenido del journal viejo
+/// queda en su sitio antes de que nada pueda sobrescribir su registro, y un corte en
+/// cualquier punto deja o el journal aún pendiente o su resultado ya aplicado.
 fn merge_replay(replay: &Replay, bs: u64, plan: &mut RebuildPlan) {
-    let mut covered: Vec<(u64, u64)> = plan.writes.iter().map(|w| (w.offset, w.offset + w.data.len() as u64)).collect();
-    covered.sort_unstable();
-    let mut writes = Vec::new();
     let mut bytes = 0u64;
-    for (blk, data) in &replay.blocks {
-        let (s, e) = (blk * bs, blk * bs + data.len() as u64);
-        let mut pos = s;
-        for &(cs, ce) in covered.iter().filter(|(cs, ce)| *cs < e && *ce > s) {
-            if cs > pos {
-                writes.push((pos, cs, *blk));
-            }
-            pos = pos.max(ce);
-        }
-        if pos < e {
-            writes.push((pos, e, *blk));
-        }
-    }
-    let new: Vec<BlockWrite> = writes
-        .into_iter()
-        .map(|(ps, pe, blk)| {
-            let d = &replay.blocks[&blk];
-            bytes += pe - ps;
+    let new: Vec<BlockWrite> = replay
+        .ordered()
+        .map(|(blk, d)| {
+            bytes += d.len() as u64;
             BlockWrite {
-                offset: ps,
-                data: d[(ps - blk * bs) as usize..(pe - blk * bs) as usize].to_vec(),
+                offset: blk * bs,
+                data: d.clone(),
                 phase: WritePhase::Data,
                 label: format!("journal: bloque {blk}"),
             }
