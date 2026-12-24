@@ -57,8 +57,18 @@ attach() {
   echo "$whole $vol $mnt"
 }
 
+# macOS puede tener el disco ocupado unos segundos (Spotlight, fseventsd) tras usarlo:
+# varios intentos con pausa antes de forzar.
 detach() {
-  hdiutil detach "$1" >/dev/null || hdiutil detach -force "$1" >/dev/null
+  for _ in 1 2 3 4 5; do
+    hdiutil detach "$1" >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  for _ in 1 2 3; do
+    hdiutil detach -force "$1" >/dev/null 2>&1 && return 0
+    sleep 3
+  done
+  hdiutil detach -force "$1" >/dev/null
 }
 
 # fsck_hfs de Apple, sin modificar nada (-n) y forzando la comprobación (-f).
