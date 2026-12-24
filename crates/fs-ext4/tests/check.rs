@@ -93,7 +93,17 @@ fn each_damage_is_detected_by_blocksmith_and_e2fsck() {
     let src = source_tree(dir.path());
     for (variant, kind, opts) in [("ext4", "ext4", &[][..]), ("ext3", "ext3", &[][..])] {
         let base = mkfs(dir.path(), variant, kind, opts, &src, "48M");
+        // Índices htree en las carpetas grandes (mkfs -d no los crea).
+        let o = std::process::Command::new("e2fsck").args(["-fyD"]).arg(&base).output().unwrap();
+        assert!(o.status.code().unwrap_or(8) < 4);
         let damages: Vec<Damage> = vec![
+            // La segunda entrada del índice con hash 0: en ext3 (sin metadata_csum) solo se ve
+            // comprobando el hash de cada entrada contra la hoja que la contiene.
+            (
+                "índice htree: hoja equivocada",
+                "EXT4_HTREE",
+                Box::new(|_| vec!["zap_block -f /muchos -o 40 -l 4 -p 0 0".into()]),
+            ),
             ("enlaces", "EXT4_LINK_COUNT", Box::new(|_| vec!["sif /corto.txt links_count 7".into()])),
             ("i_blocks", "EXT4_INODE_BLOCKS", Box::new(|_| vec!["sif /bloque.bin blocks 99".into()])),
             ("huérfano", "EXT4_UNATTACHED_INODE", Box::new(|_| vec!["unlink /bloque.bin".into()])),

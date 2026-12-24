@@ -10,7 +10,7 @@ use blocksmith_fs_core::{
 use serde_json::json;
 
 use crate::checksum::crc32c;
-use crate::dir::{parse_dx_node, parse_dx_root, DirEntry};
+use crate::dir::{parse_block, parse_dx_node, parse_dx_root, DirEntry};
 use crate::extents::FileMap;
 use crate::groups::{flags as gflags, GroupDesc};
 use crate::inode::{dirent_type, flags, ino, mode, Inode};
@@ -1064,13 +1064,20 @@ fn check_htree(fs: &Ext4, d: u32, st: &InodeState, f: &mut Findings) -> bool {
     let mut frontier = root.entries.clone();
     for _ in 0..root.indirect_levels {
         let mut next = Vec::new();
-        for (_, blk) in &frontier {
+        for (parent_hash, blk) in &frontier {
             let block = phys(*blk as u64).and_then(|p| fs.block(p).ok());
             match block.as_deref().and_then(parse_dx_node) {
                 Some(_) if block.as_deref().is_some_and(|b| u16::from_le_bytes([b[8], b[9]]) != limit_of(8)) => {
                     return problem(f, format!("el nodo del índice en el bloque {blk} tiene una capacidad imposible"))
                 }
-                Some(e) if dx_ok(block.as_deref().expect("leído")) => next.extend(e),
+                // La primera entrada de un nodo no guarda hash (ahí va el contador): hereda
+                // el de la entrada del nivel superior que apunta al nodo.
+                Some(mut e) if dx_ok(block.as_deref().expect("leído")) => {
+                    if let Some(first) = e.first_mut() {
+                        first.0 = *parent_hash;
+                    }
+                    next.extend(e)
+                }
                 Some(_) => return problem(f, format!("la suma del nodo del índice en el bloque {blk} no coincide")),
                 None => return problem(f, format!("el nodo del índice en el bloque {blk} no es válido")),
             }
@@ -1086,6 +1093,31 @@ fn check_htree(fs: &Ext4, d: u32, st: &InodeState, f: &mut Findings) -> bool {
             return problem(f, "las entradas del índice no están ordenadas por hash".into());
         }
         last = *hash;
+    }
+    // Cada entrada debe estar en la hoja que le toca por su hash: entre el mínimo de la
+    // hoja y el de la siguiente (incluido, como admite e2fsck). Las carpetas cifradas o
+    // sin distinción de mayúsculas usan otro hash y no se comprueban aquí.
+    let version = crate::htree::effective_version(root.hash_version, &fs.sb);
+    let hashed = !st.inode.has_flag(flags::ENCRYPT) && !st.inode.has_flag(flags::CASEFOLD);
+    if hashed && crate::htree::dir_hash(b"", version, fs.sb.hash_seed).is_some() {
+        let csum_tail = seed.is_some();
+        for (i, (hash, blk)) in frontier.iter().enumerate() {
+            let min = if i == 0 { 0 } else { hash & !1 };
+            let max = frontier.get(i + 1).map(|(h, _)| h & !1).unwrap_or(u32::MAX);
+            let Some(b) = phys(*blk as u64).and_then(|p| fs.block(p).ok()) else { continue };
+            for e in parse_block(&b, *blk as u64, csum_tail).0.iter().filter(|e| e.inode != 0) {
+                let (h, _) = crate::htree::dir_hash(&e.name, version, fs.sb.hash_seed).expect("versión admitida");
+                if h < min || h > max {
+                    return problem(
+                        f,
+                        format!(
+                            "«{}» está en la hoja del bloque {blk} y su hash ({h:#010x}) no corresponde a esa hoja",
+                            String::from_utf8_lossy(&e.name)
+                        ),
+                    );
+                }
+            }
+        }
     }
     true
 }

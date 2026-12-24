@@ -8,7 +8,8 @@
 //!   (la carpeta crece si hace falta).
 //! - Recuentos de enlaces, i_blocks, tamaño de carpetas y sumas de inodos.
 //! - Bloques compartidos: se copian a bloques propios del segundo archivo.
-//! - Índices htree que no son válidos: la carpeta pasa a ser lineal (válido en ext4).
+//! - Índices htree que no son válidos: se rehacen con el hash de cada nombre (uno o dos
+//!   niveles); si no se puede, la carpeta pasa a ser lineal (también válido en ext4).
 //! - Bitmaps, contadores de grupo, sumas y superbloque; lista de huérfanos liberada.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -239,6 +240,8 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
         dirty_dirs.insert((*d, p));
     }
     let lf = scan.lost_found;
+    // lost+found indexada que recibe entradas: hay que rehacer su índice (y su mapa final).
+    let mut lf_final: Option<(u32, FileMap)> = None;
     // Carpetas a mover: la cabeza de cada subárbol desconectado.
     let disconnected: BTreeSet<u32> = scan.disconnected_dirs.iter().copied().collect();
     let moved_dirs: Vec<u32> = scan
@@ -319,6 +322,7 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
             return Err(FsError::Unsupported("/lost+found guardada en línea (inline_data)"));
         }
         let mut lf_map = lf_state.map.clone();
+        let lf_indexed = lf_state.inode.has_flag(flags::INDEX);
         raw_of(&mut inodes, lf)?;
         for n in &to_reconnect {
             let st = &scan.inodes[n];
@@ -331,7 +335,11 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
                 .iter()
                 .flat_map(|r| (0..r.len as u64).map(move |k| (r.logical + k, r.physical + k)))
                 .collect();
-            for (_, p) in &blocks {
+            for (l, p) in &blocks {
+                // En una carpeta indexada el bloque 0 es la raíz del índice: no admite entradas.
+                if lf_indexed && *l == 0 {
+                    continue;
+                }
                 let b = w.get(*p, WritePhase::Commit, "lost+found")?;
                 if insert_entry(b, csum, *n, &name, ft) {
                     dirty_dirs.insert((lf, *p));
@@ -372,6 +380,9 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
                     "archivo en uso al que no apuntaba ninguna carpeta".into()
                 }),
             });
+        }
+        if lf_indexed && !to_reconnect.is_empty() {
+            lf_final = Some((lf, lf_map));
         }
     }
 
@@ -457,19 +468,26 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
         });
     }
 
-    // ── Índices htree no válidos: la carpeta pasa a ser lineal ───────────────
-    for d in &scan.htree_bad {
-        let st = &scan.inodes[d];
+    // ── Índices htree: se rehacen con sus hashes; si no se puede, carpeta lineal ──
+    let mut to_index: BTreeMap<u32, FileMap> =
+        scan.htree_bad.iter().map(|d| (*d, scan.inodes[d].map.clone())).collect();
+    if let Some((d, map)) = lf_final {
+        to_index.insert(d, map);
+    }
+    for (d, map) in &to_index {
         raw_of(&mut inodes, *d)?;
+        let parent = *parent_final.get(d).unwrap_or(&ino::ROOT);
         let raw = inodes.get_mut(d).expect("cargado");
+        if reindex(fs, *d, map, parent, &mut w, raw, &mut dirty_dirs)? {
+            continue;
+        }
         let fl = le_u32(raw, 0x20) & !flags::INDEX;
         raw[0x20..0x24].copy_from_slice(&fl.to_le_bytes());
-        for r in &st.map.runs {
+        for r in &map.runs {
             for k in 0..r.len as u64 {
                 let (l, p) = (r.logical + k, r.physical + k);
                 let b = w.get(p, WritePhase::Commit, "carpeta")?.clone();
                 if l == 0 {
-                    let parent = *parent_final.get(d).unwrap_or(&ino::ROOT);
                     let mut nb = vec![0u8; bs as usize];
                     write_block(&mut nb, &[(*d, b".".as_slice(), 2), (parent, b"..".as_slice(), 2)], csum);
                     w.put(p, WritePhase::Commit, "carpeta", nb);
@@ -753,6 +771,171 @@ pub fn plan_rebuild(fs: &Ext4, scan: &Ext4Scan) -> FsResult<RebuildPlan> {
         tree_after,
         root_id: ino::ROOT as u64,
     })
+}
+
+/// Rehace el índice htree de la carpeta `d` dentro de sus propios bloques: todas sus
+/// entradas, ordenadas por hash y repartidas por igual entre las hojas (sin partir
+/// nunca un grupo con el mismo hash), y una raíz con «.», «..» y el índice; si las hojas
+/// no caben en la raíz, con un nivel de nodos intermedios (dos niveles, el máximo sin
+/// largedir). Devuelve `false`, sin tocar nada, si no se puede (volumen sin dir_index,
+/// carpeta cifrada o sin distinción de mayúsculas, hash no admitido, carpeta demasiado
+/// grande o entradas que no caben): entonces la carpeta pasa a ser lineal.
+fn reindex(
+    fs: &Ext4,
+    d: u32,
+    map: &FileMap,
+    parent: u32,
+    w: &mut Writer,
+    raw: &mut [u8],
+    dirty: &mut BTreeSet<(u32, u64)>,
+) -> FsResult<bool> {
+    use crate::dir::{entry_len, parse_block};
+    use crate::htree::{dir_hash, effective_version};
+    let sb = &fs.sb;
+    let fl = le_u32(raw, 0x20);
+    if !sb.has_compat(crate::superblock::compat::DIR_INDEX) || fl & (flags::ENCRYPT | flags::CASEFOLD) != 0 {
+        return Ok(false);
+    }
+    let stored = sb.def_hash_version;
+    let version = effective_version(stored, sb);
+    if dir_hash(b"", version, sb.hash_seed).is_none() {
+        return Ok(false);
+    }
+    let bs = sb.block_size as usize;
+    let csum = sb.metadata_csum();
+    let mut blocks: Vec<(u64, u64)> =
+        map.runs.iter().flat_map(|r| (0..r.len as u64).map(move |k| (r.logical + k, r.physical + k))).collect();
+    blocks.sort_unstable();
+    if blocks.first().map(|b| b.0) != Some(0) || blocks.len() < 2 {
+        return Ok(false);
+    }
+    let limit = (bs - 0x20 - if csum { 8 } else { 0 }) / 8;
+    let node_limit = (bs - 8 - if csum { 8 } else { 0 }) / 8;
+    // Nodos intermedios necesarios: salen de los propios bloques de la carpeta.
+    let mut nodes = 0usize;
+    while blocks.len() - 1 - nodes > if nodes == 0 { limit } else { nodes * node_limit } {
+        nodes += 1;
+        if nodes > limit || blocks.len() < 2 + nodes {
+            return Ok(false);
+        }
+    }
+    let node_blocks = &blocks[1..1 + nodes];
+    let leaves = &blocks[1 + nodes..];
+    // Entradas actuales (con los cambios ya hechos por la reconstrucción).
+    let mut items: Vec<(u32, u32, u32, Vec<u8>, u8)> = Vec::new();
+    for (l, p) in &blocks {
+        let b = match w.blocks.get(p) {
+            Some((_, _, data)) => data.clone(),
+            None => fs.block(*p).map_err(err)?,
+        };
+        for e in parse_block(&b, *l, csum).0 {
+            if e.inode == 0 || e.name == b"." || e.name == b".." {
+                continue;
+            }
+            let (h, minor) = dir_hash(&e.name, version, sb.hash_seed).expect("versión admitida");
+            items.push((h, minor, e.inode, e.name, e.file_type));
+        }
+    }
+    items.sort_by(|a, b| (a.0, a.1, &a.3).cmp(&(b.0, b.1, &b.3)));
+    // Reparto: grupos con el mismo hash, hasta llenar cada hoja por igual.
+    let capacity = bs - if csum { crate::dir::TAIL } else { 0 };
+    let mut remaining: usize = items.iter().map(|i| entry_len(i.3.len())).sum();
+    let mut assign: Vec<Vec<usize>> = vec![Vec::new(); leaves.len()];
+    let (mut cur, mut fill, mut i) = (0usize, 0usize, 0usize);
+    // Objetivo de cada hoja: lo que queda repartido entre las hojas que quedan.
+    let mut target = remaining.div_ceil(leaves.len());
+    while i < items.len() {
+        let mut j = i;
+        while j < items.len() && items[j].0 == items[i].0 {
+            j += 1;
+        }
+        let size: usize = items[i..j].iter().map(|x| entry_len(x.3.len())).sum();
+        if size > capacity {
+            return Ok(false);
+        }
+        // Se pasa a la hoja siguiente si no cabe o si pasarse del objetivo aleja más que quedarse corto.
+        let overshoot = (fill + size).saturating_sub(target);
+        if fill > 0 && cur + 1 < leaves.len() && (fill + size > capacity || overshoot > target.saturating_sub(fill)) {
+            cur += 1;
+            fill = 0;
+            target = remaining.div_ceil(leaves.len() - cur);
+        } else if fill + size > capacity {
+            return Ok(false);
+        }
+        assign[cur].extend(i..j);
+        fill += size;
+        remaining -= size;
+        i = j;
+    }
+    // Hash mínimo de cada hoja; las vacías del final, por encima de todo lo anterior.
+    let max_hash = items.last().map(|x| x.0).unwrap_or(0);
+    let hashes: Vec<u32> = assign
+        .iter()
+        .map(|a| a.first().map(|k| items[*k].0).unwrap_or(max_hash.saturating_add(2).min(0xFFFF_FFFE)))
+        .collect();
+    let ft = |t: u8| if sb.has_incompat(crate::superblock::incompat::FILETYPE) { t } else { 0 };
+    // Raíz: «.», «..» (hasta el final del bloque) y el índice.
+    let mut root = vec![0u8; bs];
+    root[0..4].copy_from_slice(&d.to_le_bytes());
+    root[4..6].copy_from_slice(&12u16.to_le_bytes());
+    root[6] = 1;
+    root[7] = ft(2);
+    root[8] = b'.';
+    root[12..16].copy_from_slice(&parent.to_le_bytes());
+    root[16..18].copy_from_slice(&((bs - 12) as u16).to_le_bytes());
+    root[18] = 2;
+    root[19] = ft(2);
+    root[20..22].copy_from_slice(b"..");
+    root[0x1C] = stored;
+    root[0x1D] = 8;
+    root[0x1E] = u8::from(nodes > 0);
+    // Contador (límite, número, primer bloque) y entradas (hash, bloque) a partir de `co`.
+    let put_index = |b: &mut [u8], co: usize, lim: usize, list: &[(u32, u64)]| {
+        b[co..co + 2].copy_from_slice(&(lim as u16).to_le_bytes());
+        b[co + 2..co + 4].copy_from_slice(&(list.len() as u16).to_le_bytes());
+        b[co + 4..co + 8].copy_from_slice(&(list[0].1 as u32).to_le_bytes());
+        for (k, (h, l)) in list.iter().enumerate().skip(1) {
+            let o = co + 8 * k;
+            b[o..o + 4].copy_from_slice(&h.to_le_bytes());
+            b[o + 4..o + 8].copy_from_slice(&(*l as u32).to_le_bytes());
+        }
+    };
+    let leaf_list: Vec<(u32, u64)> = leaves.iter().zip(&hashes).map(|((l, _), h)| (*h, *l)).collect();
+    if let Some(base) = leaf_list.len().checked_div(nodes) {
+        // Hojas repartidas por igual entre los nodos; cada nodo, con su hash mínimo en la raíz.
+        let extra = leaf_list.len() % nodes;
+        let mut top = Vec::new();
+        let mut start = 0;
+        for (k, (nl, np)) in node_blocks.iter().copied().enumerate() {
+            let n = base + usize::from(k < extra);
+            let chunk = &leaf_list[start..start + n];
+            start += n;
+            let mut node = vec![0u8; bs];
+            // Entrada vacía que ocupa todo el bloque (así lo ven quienes leen carpetas lineales).
+            node[4..6].copy_from_slice(&(bs as u16).to_le_bytes());
+            put_index(&mut node, 8, node_limit, chunk);
+            w.put(np, WritePhase::Commit, "carpeta (índice)", node);
+            dirty.insert((d, np));
+            top.push((chunk[0].0, nl));
+        }
+        put_index(&mut root, 0x20, limit, &top);
+    } else {
+        put_index(&mut root, 0x20, limit, &leaf_list);
+    }
+    w.put(blocks[0].1, WritePhase::Commit, "carpeta (índice)", root);
+    dirty.insert((d, blocks[0].1));
+    for (k, (_, p)) in leaves.iter().enumerate() {
+        let refs: Vec<(u32, &[u8], u8)> =
+            assign[k].iter().map(|x| (items[*x].2, items[*x].3.as_slice(), ft(items[*x].4))).collect();
+        let mut nb = vec![0u8; bs];
+        if !write_block(&mut nb, &refs, csum) {
+            return Err(err(format!("no caben las entradas de la hoja {k} de la carpeta {d}")));
+        }
+        w.put(*p, WritePhase::Commit, "carpeta", nb);
+        dirty.insert((d, *p));
+    }
+    raw[0x20..0x24].copy_from_slice(&(fl | flags::INDEX).to_le_bytes());
+    Ok(true)
 }
 
 /// Añade un bloque al final de una carpeta (extents en el inodo o bloques directos).

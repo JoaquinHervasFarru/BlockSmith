@@ -79,12 +79,15 @@ El análisis sigue las cinco fases clásicas de verificación de ext: (1) inodos
 y bloques compartidos; (2) entradas de directorio, `.`/`..`, tipos y sumas de control; (3) conectividad del
 árbol; (4) contadores de enlaces; (5) mapas de bits y contadores de grupos y del superbloque. Comprueba las
 sumas de control de `metadata_csum` (superbloque, descriptores, inodos, extents, directorios, htree y mapas
-de bits) y la estructura de los índices htree.
+de bits) y los índices htree: su estructura y que cada nombre esté en la hoja que le corresponde por su
+hash (legacy, half-MD4 y TEA, con y sin signo).
 
 La reconstrucción repara en su sitio: quita entradas inválidas, rehace `.` y `..`, lleva a `lost+found`
 (como `#inodo`) las carpetas y archivos desconectados, da una copia propia a los bloques compartidos,
-convierte un índice htree dañado en un directorio lineal, corrige enlaces, `i_blocks`, la cadena de
-huérfanos, los mapas de bits y todos los contadores, con sus sumas de control.
+rehace los índices htree dañados (con uno o dos niveles, como el original) calculando el hash de cada
+nombre, corrige enlaces, `i_blocks`, la cadena de huérfanos, los mapas de bits y todos los contadores, con
+sus sumas de control. Solo si un índice no se puede rehacer (carpetas cifradas o que no distinguen
+mayúsculas, o volúmenes sin `dir_index`) la carpeta pasa a ser lineal, que también es válido.
 
 - **Journal pendiente** (el volumen no se desmontó limpiamente): BlockSmith aplica las transacciones
   confirmadas sobre una copia en memoria, nunca sobre el origen, y analiza ese resultado; la reconstrucción

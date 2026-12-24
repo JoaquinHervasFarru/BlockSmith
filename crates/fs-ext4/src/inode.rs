@@ -22,6 +22,8 @@ pub mod flags {
     pub const EA_INODE: u32 = 0x200000;
     pub const INLINE_DATA: u32 = 0x1000_0000;
     pub const ENCRYPT: u32 = 0x800;
+    /// Carpeta que no distingue mayúsculas: su hash se calcula sobre el nombre normalizado.
+    pub const CASEFOLD: u32 = 0x4000_0000;
 }
 
 /// Inodos reservados.

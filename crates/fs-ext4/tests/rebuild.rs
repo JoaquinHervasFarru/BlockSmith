@@ -115,6 +115,10 @@ fn every_damage_is_repaired() {
             ("entrada rota", vec!["zap_block -f /a -o 4 -l 2 -p 0x01 0".into()], false),
             ("«..» equivocado", vec!["zap_block -f /a/b -o 12 -l 1 -p 0x0b 0".into()], false),
             ("índice htree dañado", vec!["zap_block -f /muchos -o 32 -l 2 -p 0xff 0".into()], false),
+            // La segunda entrada del índice con hash 0: la primera hoja abarca menos de lo
+            // que contiene (y, con metadata_csum, la suma de la raíz deja de cuadrar).
+            ("índice htree: hojas desordenadas", vec!["zap_block -f /muchos -o 40 -l 4 -p 0 0".into()], false),
+            ("índice htree: versión de hash", vec!["zap_block -f /muchos -o 28 -l 1 -p 0x7f 0".into()], false),
             (
                 "bloque compartido",
                 vec![format!(
@@ -149,6 +153,14 @@ fn every_damage_is_repaired() {
                 .map(|f| format!("{}: {}", f.code, f.message))
                 .collect();
             assert!(left.is_empty(), "{variant}/{what}: quedan hallazgos: {left:#?}");
+            if what.starts_with("índice htree") {
+                // El índice se rehace con sus hashes (no se convierte en carpeta lineal).
+                let n = inode_of(&out, "/muchos");
+                assert!(
+                    fs.inode(n).unwrap().has_flag(blocksmith_fs_ext4::inode::flags::INDEX),
+                    "{variant}/{what}: /muchos ya no tiene índice"
+                );
+            }
             if !lossy {
                 let after = contents(&fixed);
                 for (c, n) in &original {
@@ -161,4 +173,91 @@ fn every_damage_is_repaired() {
             }
         }
     }
+}
+
+/// Una carpeta tan grande que su índice necesita dos niveles (raíz y nodos intermedios):
+/// al dañar la raíz, el índice se rehace también con dos niveles y e2fsck lo acepta.
+#[test]
+fn large_directory_gets_a_two_level_index() {
+    if !has("mkfs.ext4") || !has("e2fsck") || !has("debugfs") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("grande");
+    std::fs::create_dir_all(src.join("enorme")).unwrap();
+    for i in 0..5000 {
+        std::fs::write(src.join(format!("enorme/fichero-con-nombre-largo-{i:05}.txt")), b"").unwrap();
+    }
+    for (variant, opts) in [("1k", &["-b", "1024"][..]), ("1k-sin-csum", &["-b", "1024", "-O", "^metadata_csum"][..])] {
+        let base = mkfs(dir.path(), variant, "ext4", opts, &src, "64M");
+        let o = Command::new("e2fsck").args(["-fyD"]).arg(&base).output().unwrap();
+        assert!(o.status.code().unwrap_or(8) < 4);
+        let levels = |img: &Path| -> u8 {
+            let o = Command::new("debugfs").args(["-R", "htree /enorme"]).arg(img).output().unwrap();
+            let t = String::from_utf8_lossy(&o.stdout).to_string();
+            t.lines().find_map(|l| l.trim().strip_prefix("Indirect levels: ")?.parse().ok()).unwrap_or(99)
+        };
+        assert_eq!(levels(&base), 1, "{variant}: e2fsck -D debería crear dos niveles");
+        let img = dir.path().join(format!("{variant}-dañado.img"));
+        std::fs::copy(&base, &img).unwrap();
+        debugfs(&img, &["zap_block -f /enorme -o 32 -l 2 -p 0xff 0".to_string()]);
+        let fixed = rebuild(&std::fs::read(&img).unwrap());
+        let out = dir.path().join(format!("{variant}-reparado.img"));
+        std::fs::write(&out, &fixed).unwrap();
+        let (ok, report) = e2fsck_ok(&out);
+        assert!(ok, "{variant}: e2fsck rechaza el índice rehecho:\n{report}");
+        assert_eq!(levels(&out), 1, "{variant}: el índice rehecho tiene dos niveles");
+        let dev = MemoryDevice::new(fixed);
+        let fs = Ext4::open(&dev).unwrap().unwrap();
+        let again = scan_volume(&fs, &mut Quiet).unwrap();
+        let left: Vec<_> = again.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();
+        assert!(left.is_empty(), "{variant}: {left:#?}");
+        let n = inode_of(&out, "/enorme");
+        let names = fs.read_dir(&fs.inode(n).unwrap()).entries.len();
+        assert_eq!(names, 5002, "{variant}: todas las entradas, más «.» y «..»");
+    }
+}
+
+/// /lost+found con índice htree (llena de entradas): los huérfanos se añaden fuera de la
+/// raíz del índice y el índice se rehace, en vez de romperse al insertar.
+#[test]
+fn orphans_go_into_an_indexed_lost_found() {
+    if !has("mkfs.ext4") || !has("e2fsck") || !has("debugfs") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("lf");
+    std::fs::create_dir_all(src.join("lost+found")).unwrap();
+    std::fs::create_dir_all(src.join("datos")).unwrap();
+    for i in 0..400 {
+        std::fs::write(src.join(format!("lost+found/#recuperado-antes-{i:04}")), b"x").unwrap();
+    }
+    for i in 0..30 {
+        std::fs::write(src.join(format!("datos/f{i}.txt")), format!("{i}")).unwrap();
+    }
+    let base = mkfs(dir.path(), "lf", "ext4", &[], &src, "32M");
+    let o = Command::new("e2fsck").args(["-fyD"]).arg(&base).output().unwrap();
+    assert!(o.status.code().unwrap_or(8) < 4);
+    let lf = inode_of(&base, "/lost+found");
+    let indexed = |img: &[u8]| {
+        let dev = MemoryDevice::new(img.to_vec());
+        let fs = Ext4::open(&dev).unwrap().unwrap();
+        fs.inode(lf).unwrap().has_flag(blocksmith_fs_ext4::inode::flags::INDEX)
+    };
+    assert!(indexed(&std::fs::read(&base).unwrap()), "e2fsck -D debería indexar /lost+found");
+    let img = dir.path().join("lf-dañado.img");
+    std::fs::copy(&base, &img).unwrap();
+    debugfs(&img, &(0..10).map(|i| format!("unlink /datos/f{i}.txt")).collect::<Vec<_>>());
+    let fixed = rebuild(&std::fs::read(&img).unwrap());
+    let out = dir.path().join("lf-reparado.img");
+    std::fs::write(&out, &fixed).unwrap();
+    let (ok, report) = e2fsck_ok(&out);
+    assert!(ok, "e2fsck rechaza la reconstrucción:\n{report}");
+    assert!(indexed(&fixed), "/lost+found conserva su índice");
+    let dev = MemoryDevice::new(fixed);
+    let fs = Ext4::open(&dev).unwrap().unwrap();
+    let again = scan_volume(&fs, &mut Quiet).unwrap();
+    let left: Vec<_> = again.result.findings.iter().filter(|f| f.severity != Severity::Cosmetic).collect();
+    assert!(left.is_empty(), "{left:#?}");
+    assert_eq!(fs.read_dir(&fs.inode(lf).unwrap()).entries.len(), 2 + 400 + 10);
 }
