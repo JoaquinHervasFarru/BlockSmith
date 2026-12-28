@@ -133,7 +133,7 @@ fn windows_volumes_and_chkdsk() {
         .findings
         .iter()
         .filter(|f| f.severity != Severity::Cosmetic)
-        .map(|f| format!("{}: {}", f.code, f.message))
+        .map(|f| format!("{}: {} {}", f.code, f.message, f.details))
         .collect();
     assert!(p.is_empty(), "volumen de Windows con hallazgos: {p:#?}");
     let (ok, out) = chkdsk(dir.path(), &vhd);

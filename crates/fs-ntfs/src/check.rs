@@ -114,6 +114,9 @@ pub struct FileInfo {
     pub links: u16,
     /// Nombres (sin los DOS), cada uno con su carpeta padre.
     pub names: Vec<FileName>,
+    /// Atributos $FILE_NAME de cualquier espacio de nombres: lo que cuenta Windows como
+    /// enlaces (un nombre largo y su nombre corto DOS en atributos separados son dos).
+    pub name_attrs: u16,
     pub size: u64,
 }
 
@@ -142,31 +145,67 @@ pub struct NtfsScan {
     pub volume_dirty: bool,
 }
 
-/// ¿Está el $LogFile limpio? `None` si no se reconoce su formato.
-pub fn logfile_clean(fs: &Ntfs) -> Option<bool> {
+/// Estado del $LogFile según la más reciente de sus dos páginas de reinicio.
+#[derive(Debug, Clone)]
+pub struct LogState {
+    pub clean: bool,
+    pub details: serde_json::Value,
+}
+
+/// ¿Está el $LogFile limpio? `None` si no se reconoce su formato. Hay dos copias de la
+/// página de reinicio (al principio y tras una página del sistema); manda la que tenga el
+/// LSN más alto. Está sucio si tiene clientes abiertos y no indica que el volumen se
+/// cerró limpiamente.
+pub fn logfile_state(fs: &Ntfs) -> Option<LogState> {
     let f = fs.file(sys::LOGFILE).ok()?;
     let data = fs.read_data(&f, "").ok()?;
     if data.len() < 4096 {
         return None;
     }
-    let page = &data[..4096];
     // ntfs-3g y chkdsk lo dejan relleno de 0xFF al vaciarlo.
-    if page.iter().all(|b| *b == 0xFF) {
-        return Some(true);
+    if data[..4096].iter().all(|b| *b == 0xFF) {
+        return Some(LogState { clean: true, details: json!({ "empty": true }) });
     }
-    if &page[..4] != b"RSTR" && &page[..4] != b"CHKD" {
-        return None;
-    }
-    let size = (blocksmith_io::endian::le_u32(page, 0x10) as usize).clamp(512, data.len());
-    let mut p = data[..size].to_vec();
-    crate::mft::apply_fixups(&mut p).ok()?;
-    let ra = le_u16(&p, 0x18) as usize;
-    if ra + 0x10 > p.len() {
-        return None;
-    }
-    let in_use = le_u16(&p, ra + 0x0C);
-    let flags = le_u16(&p, ra + 0x0E);
-    Some(in_use == 0xFFFF || flags & 0x0002 != 0)
+    let page = |at: usize| -> Option<(u64, u16, u16, u16, usize)> {
+        let h = data.get(at..at + 0x20)?;
+        if &h[..4] != b"RSTR" && &h[..4] != b"CHKD" {
+            return None;
+        }
+        let size = blocksmith_io::endian::le_u32(h, 0x10) as usize;
+        if !(512..=65536).contains(&size) || !size.is_power_of_two() || at + size > data.len() {
+            return None;
+        }
+        let mut p = data[at..at + size].to_vec();
+        crate::mft::apply_fixups(&mut p).ok()?;
+        let ra = le_u16(&p, 0x18) as usize;
+        if ra + 0x10 > p.len() {
+            return None;
+        }
+        Some((
+            blocksmith_io::endian::le_u64(&p, ra),
+            le_u16(&p, ra + 0x0C),
+            le_u16(&p, ra + 0x0E),
+            le_u16(&p, 0x1C),
+            size,
+        ))
+    };
+    let first = page(0);
+    let second = first.map(|x| x.4).or(Some(4096)).and_then(page);
+    let best = match (first, second) {
+        (Some(a), Some(b)) => Some(if b.0 > a.0 { b } else { a }),
+        (a, b) => a.or(b),
+    }?;
+    let (lsn, in_use, flags, major, _) = best;
+    Some(LogState {
+        clean: in_use == 0xFFFF || flags & 0x0002 != 0,
+        details: json!({ "lsn": lsn, "client_in_use": in_use, "flags": flags, "major": major,
+            "pages": [first.map(|x| (x.0, x.1, x.2)), second.map(|x| (x.0, x.1, x.2))] }),
+    })
+}
+
+/// ¿Está el $LogFile limpio? `None` si no se reconoce su formato.
+pub fn logfile_clean(fs: &Ntfs) -> Option<bool> {
+    logfile_state(fs).map(|s| s.clean)
 }
 
 pub fn scan_volume(fs: &Ntfs, progress: &mut dyn Progress) -> FsResult<NtfsScan> {
@@ -218,14 +257,18 @@ pub fn scan_volume(fs: &Ntfs, progress: &mut dyn Progress) -> FsResult<NtfsScan>
             "El volumen está marcado como sucio: no se desmontó limpiamente o Windows pidió revisarlo".into(),
         );
     }
-    let logfile = logfile_clean(fs);
-    let logfile_pending = logfile == Some(false);
+    let logfile = logfile_state(fs);
+    let logfile_pending = logfile.as_ref().is_some_and(|l| !l.clean);
     match logfile {
-        Some(true) => {}
-        Some(false) => f.header(
+        Some(l) if l.clean => {}
+        Some(l) => f.push(
             "NTFS_LOGFILE_PENDING",
             Severity::Minor,
+            ObjectType::Header,
+            None,
+            None,
             "$LogFile tiene operaciones sin aplicar: el volumen no se cerró limpiamente".into(),
+            l.details,
         ),
         None => f.header("NTFS_LOGFILE", Severity::Minor, "$LogFile no tiene un formato reconocible".into()),
     }
@@ -398,6 +441,7 @@ pub fn scan_volume(fs: &Ntfs, progress: &mut dyn Progress) -> FsResult<NtfsScan>
                 sequence: file.record.sequence,
                 is_dir: is_dir && has_index,
                 links: file.record.links,
+                name_attrs: file.file_names().len() as u16,
                 names,
                 size: size.unwrap_or(0),
             },
@@ -582,7 +626,7 @@ pub fn scan_volume(fs: &Ntfs, progress: &mut dyn Progress) -> FsResult<NtfsScan>
                 );
             }
         }
-        let count = info.names.len() as u16;
+        let count = info.name_attrs;
         if *n >= sys::FIRST_USER && info.links != count && count > 0 {
             link_fixes.insert(*n, count);
             f.push(
