@@ -125,7 +125,7 @@ fn capabilities(fs_type: &str) -> CapabilitiesDto {
             rebuild: "yes",
             write_in_place: "yes",
             note: Some(
-                "Se reconstruyen los índices de carpeta y se recuperan los archivos perdidos (a found.000); la reconstrucción se puede exportar a una imagen nueva o aplicar en el origen, con copia de deshacer. Si $LogFile tiene operaciones pendientes, antes hay que montarlo una vez en Windows. Copiar los archivos a otro disco, de momento, desde la CLI (recover).".into(),
+                "Se reconstruyen los índices de carpeta y se recuperan los archivos perdidos (a found.000); la reconstrucción se puede exportar a una imagen nueva o aplicar en el origen, con copia de deshacer. Si viene de un apagado brusco, conviene montarlo antes una vez en Windows: $LogFile se reinicia al reparar. Copiar los archivos a otro disco, de momento, desde la CLI (recover).".into(),
             ),
         },
         "unknown" => CapabilitiesDto {

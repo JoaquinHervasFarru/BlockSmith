@@ -141,7 +141,8 @@ pub struct NtfsScan {
     pub used_clusters: Bitmap,
     pub used_records: Bitmap,
     pub link_fixes: BTreeMap<u64, u16>,
-    pub logfile_pending: bool,
+    /// $LogFile sin indicar un cierre limpio (la reparación lo reinicia).
+    pub logfile_active: bool,
     pub volume_dirty: bool,
 }
 
@@ -258,16 +259,21 @@ pub fn scan_volume(fs: &Ntfs, progress: &mut dyn Progress) -> FsResult<NtfsScan>
         );
     }
     let logfile = logfile_state(fs);
-    let logfile_pending = logfile.as_ref().is_some_and(|l| !l.clean);
+    let logfile_active = logfile.as_ref().is_some_and(|l| !l.clean);
+    // Windows 8 y posteriores (formato 2.0) dejan el registro así también tras un
+    // desmontaje limpio: no basta para saber si hay operaciones pendientes. Se avisa y la
+    // reparación lo reinicia (como chkdsk y ntfs-3g), para que Windows no reaplique nada
+    // viejo encima de lo reparado.
     match logfile {
         Some(l) if l.clean => {}
         Some(l) => f.push(
-            "NTFS_LOGFILE_PENDING",
-            Severity::Minor,
+            "NTFS_LOGFILE_ACTIVE",
+            Severity::Cosmetic,
             ObjectType::Header,
             None,
             None,
-            "$LogFile tiene operaciones sin aplicar: el volumen no se cerró limpiamente".into(),
+            "$LogFile no indica un cierre limpio (habitual en Windows 8 y posteriores); si se repara, se reinicia"
+                .into(),
             l.details,
         ),
         None => f.header("NTFS_LOGFILE", Severity::Minor, "$LogFile no tiene un formato reconocible".into()),
@@ -743,7 +749,7 @@ pub fn scan_volume(fs: &Ntfs, progress: &mut dyn Progress) -> FsResult<NtfsScan>
         used_clusters,
         used_records,
         link_fixes,
-        logfile_pending,
+        logfile_active,
         volume_dirty,
     })
 }

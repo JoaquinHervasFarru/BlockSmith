@@ -169,7 +169,7 @@ impl AnyScan {
         match self {
             Self::Hfs(s) => s.result.findings.iter().any(|f| f.code == "HFS_JOURNAL_PENDING"),
             Self::Ext4(s) => s.journal_pending,
-            Self::Ntfs(s) => s.logfile_pending,
+            Self::Ntfs(_) => false,
         }
     }
 }

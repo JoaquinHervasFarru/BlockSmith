@@ -10,8 +10,9 @@
 //! - Enlaces, $Bitmap, mapa de bits de la MFT, $MFTMirr, copia del sector de arranque y
 //!   la marca de volumen sucio.
 //!
-//! Si $LogFile tiene operaciones pendientes no se repara: su formato no es público y
-//! aplicarlas o descartarlas a ciegas podría dejar el volumen peor.
+//! $LogFile: su formato no es público, así que sus operaciones no se aplican; si no
+//! indica un cierre limpio, al reparar se reinicia (como hacen chkdsk y ntfs-3g) para que
+//! Windows no las reaplique encima de lo reparado.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,11 +70,6 @@ impl Alloc {
     }
 }
 
-fn ntfs_now() -> u64 {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    (secs + 11_644_473_600) * 10_000_000
-}
-
 /// Escrituras de un tramo lógico de un atributo (`bytes` desde el VCN 0 de `runs`).
 fn runs_writes(
     runs: &[Run],
@@ -112,11 +108,6 @@ fn raw_attr(rec: &[u8], a: &Attribute) -> Vec<u8> {
 }
 
 pub fn plan_rebuild(fs: &Ntfs, scan: &NtfsScan) -> FsResult<RebuildPlan> {
-    if scan.logfile_pending {
-        return Err(FsError::Unsupported(
-            "$LogFile tiene operaciones sin aplicar: monta el volumen una vez en Windows para que las aplique",
-        ));
-    }
     let cs = fs.cluster_size();
     let rs = fs.record_size() as usize;
     let total = fs.boot.total_clusters();
@@ -326,7 +317,6 @@ pub fn plan_rebuild(fs: &Ntfs, scan: &NtfsScan) -> FsResult<RebuildPlan> {
         .ok_or_else(|| err("la raíz no tiene índice"))?;
     if let Some((fnum, fseq, fname)) = &found {
         // Registro nuevo de la carpeta de recuperados.
-        let now = ntfs_now();
         let usa_count = rs / 512 + 1;
         let first = (0x30 + 2 * usa_count + 7) & !7;
         let mut rec = vec![0u8; rs];
@@ -351,9 +341,9 @@ pub fn plan_rebuild(fs: &Ntfs, scan: &NtfsScan) -> FsResult<RebuildPlan> {
             .first()
             .and_then(|a| a.value().map(|v| v.to_vec()))
             .ok_or_else(|| err("la raíz no tiene $STANDARD_INFORMATION"))?;
-        for t in 0..4 {
-            si[8 * t..8 * t + 8].copy_from_slice(&now.to_le_bytes());
-        }
+        // Fechas de la carpeta plantilla: así el plan es siempre el mismo (el que se revisó
+        // y el que se recalcula justo antes de escribir).
+        let now = u64::from_le_bytes(si[0..8].try_into().expect("8"));
         si[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
         if si.len() >= 0x48 {
             si[0x40..0x48].fill(0);
@@ -693,6 +683,26 @@ pub fn plan_rebuild(fs: &Ntfs, scan: &NtfsScan) -> FsResult<RebuildPlan> {
         };
         if have[n as usize * rs..(n as usize + 1) * rs] != want[..] {
             writes.extend(runs_writes(&mruns, cs, n * rs as u64, &want, WritePhase::Finalize, "$MFTMirr")?);
+        }
+    }
+    // $LogFile sin cierre limpio: se reinicia (relleno de 0xFF, que Windows vuelve a
+    // inicializar al montar), para que no se reaplique nada viejo encima de lo reparado.
+    if scan.logfile_active && !writes.is_empty() {
+        let lf = load(sys::LOGFILE)?;
+        let frags = lf.attrs(kind::DATA, "");
+        let size = frags.iter().find_map(|a| match a.body {
+            Body::NonResident { start_vcn: 0, size, .. } => Some(size),
+            _ => None,
+        });
+        if let Some(size) = size {
+            let runs = runs_of(&frags);
+            let chunk = 1u64 << 20;
+            let mut pos = 0;
+            while pos < size {
+                let n = chunk.min(size - pos);
+                writes.extend(runs_writes(&runs, cs, pos, &vec![0xFF; n as usize], WritePhase::Finalize, "$LogFile")?);
+                pos += n;
+            }
         }
     }
     // Copia del sector de arranque.

@@ -133,8 +133,10 @@ bloques compartidos y corrige enlaces, mapas de bits, `$MFTMirr`, la copia del s
 marca de volumen sucio. Se exporta a una imagen nueva o se aplica en el origen con copia de deshacer; NTFS
 se repara en su sitio, así que un corte se resuelve revirtiendo o completando desde «Transacciones».
 
-- Si `$LogFile` tiene operaciones pendientes, no se repara: hay que montar el volumen una vez en Windows
-  (su formato no es público y aplicarlas o descartarlas a ciegas podría dejarlo peor).
+- `$LogFile`: su formato no es público y sus operaciones no se aplican. Windows 8 y posteriores lo dejan sin
+  marca de cierre limpio incluso al desmontar bien, así que solo se avisa; al reparar se reinicia (como
+  hacen `chkdsk` y ntfs-3g), para que Windows no reaplique nada viejo encima de lo reparado. Si el volumen
+  viene de un apagado brusco, lo más prudente es montarlo antes una vez en Windows.
 - **Recuperar archivos** sin tocar el volumen (también los que el índice perdió y los huérfanos):
   `blocksmith-cli recover <imagen> --to <carpeta en otro disco>`. En la app llegará con la vista de
   recuperación.
