@@ -57,6 +57,13 @@ fn attach(dir: &Path, vhd: &Path) {
 
 fn detach(dir: &Path, vhd: &Path) {
     diskpart(dir, &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
+    // Windows tarda un poco en soltar el archivo tras desconectar el disco.
+    for _ in 0..30 {
+        if std::fs::OpenOptions::new().write(true).open(vhd).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 /// (inicio, longitud) de la primera partición MBR del disco virtual.
@@ -142,12 +149,12 @@ fn windows_volumes_and_chkdsk() {
 
     // 2. Cada daño: chkdsk lo ve y, tras reparar con BlockSmith, el volumen está sano.
     let mut failures = Vec::new();
-    for (what, code, _, apply) in damage::damages() {
+    for (i, (what, code, _, apply)) in damage::damages().into_iter().enumerate() {
         let mut img = base.clone();
         apply(&mut img);
         let found = scan_of(&img).result.findings.iter().any(|f| f.code == code);
         assert!(found, "{what}: BlockSmith no detecta {code}");
-        let damaged_vhd = dir.path().join("dañado.vhd");
+        let damaged_vhd = dir.path().join(format!("dañado-{i}.vhd"));
         let mut d = disk.clone();
         d[start..start + len].copy_from_slice(&img);
         std::fs::write(&damaged_vhd, &d).unwrap();
@@ -165,7 +172,7 @@ fn windows_volumes_and_chkdsk() {
         };
         let mut fixed = img.clone();
         blocksmith_rebuilder::apply_in_memory(&mut fixed, 0, len as u64, &plan).unwrap();
-        let repaired_vhd = dir.path().join("reparado.vhd");
+        let repaired_vhd = dir.path().join(format!("reparado-{i}.vhd"));
         d[start..start + len].copy_from_slice(&fixed);
         std::fs::write(&repaired_vhd, &d).unwrap();
         let (clean, out) = chkdsk(dir.path(), &repaired_vhd);
@@ -177,6 +184,8 @@ fn windows_volumes_and_chkdsk() {
         if !clean {
             failures.push(format!("{what}: chkdsk tras la reparación:\n{out}"));
         }
+        let _ = std::fs::remove_file(&damaged_vhd);
+        let _ = std::fs::remove_file(&repaired_vhd);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
