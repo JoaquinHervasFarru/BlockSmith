@@ -16,3 +16,6 @@ workspace = true
 blocksmith-fs-core = { version = "0.1.0", path = "../fs-core" }
 blocksmith-io = { version = "0.1.0", path = "../io" }
 thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
