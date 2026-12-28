@@ -188,6 +188,12 @@ impl<'a> Ntfs<'a> {
     /// Archivo con todos sus atributos (sigue $ATTRIBUTE_LIST hasta los registros de extensión).
     pub fn file(&self, n: u64) -> Result<File, String> {
         let record = self.record(n).map_err(|e| format!("registro {n}: {e:?}"))?;
+        Ok(self.file_from(record))
+    }
+
+    /// Igual que [`Ntfs::file`], a partir de un registro base ya leído.
+    pub fn file_from(&self, record: FileRecord) -> File {
+        let n = record.number;
         let mut attributes: Vec<(u64, Attribute)> = record.attributes.iter().map(|a| (n, a.clone())).collect();
         let mut extensions = Vec::new();
         let mut problems = record.problems.clone();
@@ -226,7 +232,7 @@ impl<'a> Ntfs<'a> {
                 Err(e) => problems.push(format!("$ATTRIBUTE_LIST ilegible: {e}")),
             }
         }
-        Ok(File { record, attributes, extensions, problems })
+        File { record, attributes, extensions, problems }
     }
 
     /// Valor completo de un atributo (residente o no) de un solo fragmento.

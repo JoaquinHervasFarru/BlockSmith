@@ -3,6 +3,7 @@
 
 pub mod attributes;
 pub mod boot_sector;
+pub mod check;
 pub mod index_i30;
 pub mod lznt1;
 pub mod mft;

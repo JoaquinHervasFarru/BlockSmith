@@ -220,3 +220,5 @@ pub fn walk(fs: &Ntfs, dir: u64, prefix: &str, out: &mut BTreeMap<String, Option
         }
     }
 }
+
+pub mod damage;
