@@ -73,12 +73,20 @@ fn partition(disk: &[u8]) -> (usize, usize) {
     (s, n)
 }
 
-fn chkdsk(dir: &Path, vhd: &Path) -> (bool, String) {
+/// (sano, código de salida, línea del veredicto, final de la salida)
+fn chkdsk(dir: &Path, vhd: &Path) -> (bool, i32, String, String) {
     attach(dir, vhd);
     let (code, out) = run("chkdsk", &[&format!("{LETTER}:")]);
     detach(dir, vhd);
     let clean = code == 0 && out.contains("found no problems");
-    (clean, out.lines().filter(|l| !l.trim().is_empty()).rev().take(12).collect::<Vec<_>>().join("\n"))
+    let verdict = out
+        .lines()
+        .find(|l| l.contains("found no problems") || l.contains("found problems") || l.contains("errors"))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let tail = out.lines().filter(|l| !l.trim().is_empty()).rev().take(12).collect::<Vec<_>>().join("\n");
+    (clean, code, verdict, tail)
 }
 
 fn populate(root: &Path) {
@@ -125,7 +133,8 @@ fn windows_volumes_and_chkdsk() {
     populate(Path::new(&root));
     // Como «Quitar hardware de forma segura»: vaciar la caché y desmontar antes de soltar
     // el disco; si no, parte de los índices queda solo en el $LogFile de Windows.
-    let (_, flush) = run("powershell", &["-NoProfile", "-Command", &format!("Write-VolumeCache -DriveLetter {LETTER}")]);
+    let (_, flush) =
+        run("powershell", &["-NoProfile", "-Command", &format!("Write-VolumeCache -DriveLetter {LETTER}")]);
     let (_, dismount) = run("fsutil", &["volume", "dismount", &format!("{LETTER}:")]);
     notice(&format!("vaciado: {} · desmontaje: {}", flush.trim(), dismount.trim()));
     detach(dir.path(), &vhd);
@@ -148,7 +157,7 @@ fn windows_volumes_and_chkdsk() {
         .map(|f| format!("{}: {} {}", f.code, f.message, f.details))
         .collect();
     assert!(p.is_empty(), "volumen de Windows con hallazgos: {p:#?}");
-    let (ok, out) = chkdsk(dir.path(), &vhd);
+    let (ok, _, _, out) = chkdsk(dir.path(), &vhd);
     assert!(ok, "chkdsk no da por sano el volumen recién creado:\n{out}");
     notice(&format!("volumen de Windows: {} archivos, sin hallazgos de BlockSmith ni de chkdsk", s.result.stats.files));
 
@@ -163,7 +172,7 @@ fn windows_volumes_and_chkdsk() {
         let mut d = disk.clone();
         d[start..start + len].copy_from_slice(&img);
         std::fs::write(&damaged_vhd, &d).unwrap();
-        let (chk_clean, _) = chkdsk(dir.path(), &damaged_vhd);
+        let (chk_clean, chk_code, chk_verdict, _) = chkdsk(dir.path(), &damaged_vhd);
 
         let dev = MemoryDevice::new(img.clone());
         let fs = Ntfs::open(&dev).unwrap().unwrap();
@@ -180,9 +189,9 @@ fn windows_volumes_and_chkdsk() {
         let repaired_vhd = dir.path().join(format!("reparado-{i}.vhd"));
         d[start..start + len].copy_from_slice(&fixed);
         std::fs::write(&repaired_vhd, &d).unwrap();
-        let (clean, out) = chkdsk(dir.path(), &repaired_vhd);
+        let (clean, _, _, out) = chkdsk(dir.path(), &repaired_vhd);
         notice(&format!(
-            "{what}: chkdsk {} el daño; tras reparar con BlockSmith, {}",
+            "{what}: chkdsk {} el daño (código {chk_code}: {chk_verdict}); tras reparar con BlockSmith, {}",
             if chk_clean { "NO detecta" } else { "detecta" },
             if clean { "sano" } else { "con problemas" }
         ));
