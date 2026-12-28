@@ -123,6 +123,11 @@ fn windows_volumes_and_chkdsk() {
     // Nombres cortos (8.3), como en los volúmenes del sistema.
     run("fsutil", &["8dot3name", "set", &format!("{LETTER}:"), "0"]);
     populate(Path::new(&root));
+    // Como «Quitar hardware de forma segura»: vaciar la caché y desmontar antes de soltar
+    // el disco; si no, parte de los índices queda solo en el $LogFile de Windows.
+    let (_, flush) = run("powershell", &["-NoProfile", "-Command", &format!("Write-VolumeCache -DriveLetter {LETTER}")]);
+    let (_, dismount) = run("fsutil", &["volume", "dismount", &format!("{LETTER}:")]);
+    notice(&format!("vaciado: {} · desmontaje: {}", flush.trim(), dismount.trim()));
     detach(dir.path(), &vhd);
 
     let disk = std::fs::read(&vhd).unwrap();
