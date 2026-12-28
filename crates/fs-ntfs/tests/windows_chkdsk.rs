@@ -48,40 +48,32 @@ fn diskpart(dir: &Path, script: &str) -> String {
     run("diskpart", &["/s", p.to_str().unwrap()]).1
 }
 
-fn letter_present() -> bool {
-    Path::new(&format!("{LETTER}:\\")).exists()
+fn powershell(script: &str) -> (i32, String) {
+    run("powershell", &["-NoProfile", "-NonInteractive", "-Command", script])
 }
 
-/// Conecta el disco virtual con la letra de prueba; falla si la letra ya estaba ocupada
-/// (sería otro disco) o si no aparece.
-fn attach(dir: &Path, vhd: &Path) {
-    assert!(!letter_present(), "{LETTER}: sigue ocupada por otro disco antes de conectar {}", vhd.display());
-    let out = diskpart(
-        dir,
-        &format!("select vdisk file=\"{}\"\nattach vdisk\nselect partition 1\nassign letter={LETTER}\n", vhd.display()),
-    );
-    for _ in 0..40 {
-        if letter_present() {
+/// Conecta el disco virtual sin letra y devuelve la ruta única de su volumen
+/// (`\\?\Volume{...}\`): así chkdsk no puede revisar otro disco por error.
+fn attach(vhd: &Path) -> String {
+    let (code, out) = powershell(&format!(
+        "$d = Mount-DiskImage -ImagePath '{}' -StorageType VHD -NoDriveLetter -PassThru | Get-Disk; \
+         ($d | Get-Partition | Get-Volume | Select-Object -First 1).Path",
+        vhd.display()
+    ));
+    let path = out.lines().map(str::trim).find(|l| l.starts_with("\\\\?\\Volume{")).map(str::to_string);
+    path.unwrap_or_else(|| panic!("no se pudo conectar {} (código {code}):\n{out}", vhd.display()))
+}
+
+/// Desconecta el disco virtual y espera a que Windows suelte el archivo.
+fn detach(vhd: &Path) {
+    let (_, out) = powershell(&format!("Dismount-DiskImage -ImagePath '{}' | Out-Null", vhd.display()));
+    for _ in 0..60 {
+        if std::fs::OpenOptions::new().write(true).open(vhd).is_ok() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    panic!("{} no aparece como {LETTER}:\n{out}", vhd.display());
-}
-
-/// Desconecta el disco virtual y comprueba que la letra queda libre y el archivo suelto.
-fn detach(dir: &Path, vhd: &Path) {
-    let mut out = String::new();
-    for _ in 0..10 {
-        out = diskpart(dir, &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
-        for _ in 0..20 {
-            if !letter_present() && std::fs::OpenOptions::new().write(true).open(vhd).is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-    }
-    panic!("no se pudo desconectar {}:\n{out}", vhd.display());
+    panic!("Windows no suelta {}:\n{out}", vhd.display());
 }
 
 /// (inicio, longitud) de la primera partición MBR del disco virtual.
@@ -92,10 +84,10 @@ fn partition(disk: &[u8]) -> (usize, usize) {
 }
 
 /// (sano, código de salida, línea del veredicto, final de la salida)
-fn chkdsk(dir: &Path, vhd: &Path) -> (bool, i32, String, String) {
-    attach(dir, vhd);
-    let (code, out) = run("chkdsk", &[&format!("{LETTER}:")]);
-    detach(dir, vhd);
+fn chkdsk(vhd: &Path) -> (bool, i32, String, String) {
+    let volume = attach(vhd);
+    let (code, out) = run("chkdsk", &[volume.trim_end_matches('\\')]);
+    detach(vhd);
     let clean = code == 0 && out.contains("found no problems");
     let verdict = out
         .lines()
@@ -151,11 +143,11 @@ fn windows_volumes_and_chkdsk() {
     populate(Path::new(&root));
     // Como «Quitar hardware de forma segura»: vaciar la caché y desmontar antes de soltar
     // el disco; si no, parte de los índices queda solo en el $LogFile de Windows.
-    let (_, flush) =
-        run("powershell", &["-NoProfile", "-Command", &format!("Write-VolumeCache -DriveLetter {LETTER}")]);
-    let (_, dismount) = run("fsutil", &["volume", "dismount", &format!("{LETTER}:")]);
-    notice(&format!("vaciado: {} · desmontaje: {}", flush.trim(), dismount.trim()));
-    detach(dir.path(), &vhd);
+    let (_, flush) = powershell(&format!("Write-VolumeCache -DriveLetter {LETTER}"));
+    if !flush.trim().is_empty() {
+        notice(&format!("vaciado de la caché: {}", flush.trim()));
+    }
+    detach(&vhd);
 
     let disk = std::fs::read(&vhd).unwrap();
     let (start, len) = partition(&disk);
@@ -175,7 +167,7 @@ fn windows_volumes_and_chkdsk() {
         .map(|f| format!("{}: {} {}", f.code, f.message, f.details))
         .collect();
     assert!(p.is_empty(), "volumen de Windows con hallazgos: {p:#?}");
-    let (ok, _, _, out) = chkdsk(dir.path(), &vhd);
+    let (ok, _, _, out) = chkdsk(&vhd);
     assert!(ok, "chkdsk no da por sano el volumen recién creado:\n{out}");
     notice(&format!("volumen de Windows: {} archivos, sin hallazgos de BlockSmith ni de chkdsk", s.result.stats.files));
 
@@ -190,7 +182,7 @@ fn windows_volumes_and_chkdsk() {
         let mut d = disk.clone();
         d[start..start + len].copy_from_slice(&img);
         std::fs::write(&damaged_vhd, &d).unwrap();
-        let (chk_clean, chk_code, chk_verdict, _) = chkdsk(dir.path(), &damaged_vhd);
+        let (chk_clean, chk_code, chk_verdict, _) = chkdsk(&damaged_vhd);
 
         let dev = MemoryDevice::new(img.clone());
         let fs = Ntfs::open(&dev).unwrap().unwrap();
@@ -207,7 +199,7 @@ fn windows_volumes_and_chkdsk() {
         let repaired_vhd = dir.path().join(format!("reparado-{i}.vhd"));
         d[start..start + len].copy_from_slice(&fixed);
         std::fs::write(&repaired_vhd, &d).unwrap();
-        let (clean, _, _, out) = chkdsk(dir.path(), &repaired_vhd);
+        let (clean, _, _, out) = chkdsk(&repaired_vhd);
         notice(&format!(
             "{what}: chkdsk {} el daño (código {chk_code}: {chk_verdict}); tras reparar con BlockSmith, {}",
             if chk_clean { "NO detecta" } else { "detecta" },
