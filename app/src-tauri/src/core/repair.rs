@@ -379,7 +379,11 @@ impl Core {
                 "journal",
                 "Journal sin transacciones pendientes",
                 "block",
-                "Monta el volumen una vez en macOS para que se apliquen y vuelve a analizarlo.",
+                if vol.fs_type == "ntfs" {
+                    "$LogFile tiene operaciones sin aplicar: monta el volumen una vez en Windows y vuelve a analizarlo."
+                } else {
+                    "Monta el volumen una vez en macOS para que se apliquen y vuelve a analizarlo."
+                },
             )
         } else {
             check(

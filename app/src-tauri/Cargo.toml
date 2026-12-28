@@ -48,6 +48,7 @@ thiserror = "2.0.21"
 zstd = "0.14.4"
 
 [dev-dependencies]
+blocksmith-fs-ntfs = { path = "../../crates/fs-ntfs" }
 tempfile = "3.27.0"
 
 [target."cfg(unix)".dependencies]

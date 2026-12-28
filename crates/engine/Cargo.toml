@@ -16,5 +16,6 @@ workspace = true
 blocksmith-fs-core = { version = "0.1.0", path = "../fs-core" }
 blocksmith-fs-ext4 = { version = "0.1.0", path = "../fs-ext4" }
 blocksmith-fs-hfsplus = { version = "0.1.0", path = "../fs-hfsplus" }
+blocksmith-fs-ntfs = { version = "0.1.0", path = "../fs-ntfs" }
 blocksmith-io = { version = "0.1.0", path = "../io" }
 serde_json = "1.0.154"

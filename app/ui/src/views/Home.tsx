@@ -104,7 +104,7 @@ export function Home() {
 
       <div className="stat-grid">
         <StatTile label="Imágenes en la biblioteca" value={list.length} />
-        <StatTile label="Volúmenes detectados" value={volumes} hint="HFS+, HFSX y ext2/3/4 se pueden analizar" />
+        <StatTile label="Volúmenes detectados" value={volumes} hint="HFS+, HFSX, ext2/3/4 y NTFS se pueden analizar" />
         <StatTile label="Análisis realizados" value={sessionList.length} />
         <StatTile label="Pendientes de reparar" value={issues} hint={issues ? "Revisa el historial" : "Nada pendiente"} />
       </div>

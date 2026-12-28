@@ -84,6 +84,8 @@ export function ApplyView() {
           <li><CircleCheck aria-hidden /> Antes de escribir se guarda una copia de cada bloque que se va a modificar en <span className="mono">{p.undoDir}</span>.</li>
           {p.fsType === "ext4" && p.journaled
             ? <li><CircleCheck aria-hidden /> La reparación se escribe primero en el journal del volumen y se confirma con una sola escritura: un corte antes deja la versión anterior; después, al montarlo o analizarlo de nuevo, se aplica entera.</li>
+            : p.fsType === "ntfs"
+              ? <li><CircleCheck aria-hidden /> NTFS se repara en su sitio: si la escritura se corta, el volumen puede quedar a medias hasta revertirla o completarla, y ambas cosas devuelven un estado coherente.</li>
             : p.fsType === "ext4"
               ? <li><CircleCheck aria-hidden /> Sin journal (ext2), se escribe en su sitio en un orden que evita estados incoherentes; si se corta, podrás revertir o completar la transacción.</li>
               : <li><CircleCheck aria-hidden /> Las estructuras nuevas se escriben en espacio libre; la cabecera del volumen se actualiza al final. Un corte antes deja la versión anterior intacta.</li>}

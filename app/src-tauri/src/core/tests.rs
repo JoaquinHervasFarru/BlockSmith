@@ -750,3 +750,127 @@ fn ext4_recovery_flag_with_empty_journal_is_cleared() {
     assert!(e.core.export(rid, &out, false, &mut NullProgress).unwrap().verified);
     assert!(e2fsck_clean(&out));
 }
+
+// ── F7: NTFS ───────────────────────────────────────────────────────────────
+
+/// ¿Se pueden crear volúmenes NTFS con contenido aquí? (mkntfs, ntfs-3g, FUSE y root).
+fn can_make_ntfs() -> bool {
+    tool_ok("mkntfs", &["--version"])
+        && std::path::Path::new("/dev/fuse").exists()
+        && std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+}
+
+/// Modifica un registro de la MFT como lo haría NTFS (sin fixups, cambio y vuelta a proteger).
+fn patch_ntfs_record(img: &mut [u8], n: u64, change: impl FnOnce(&mut Vec<u8>)) {
+    use blocksmith_fs_ntfs::mft::{apply_fixups, protect};
+    let (off, rs) = {
+        let dev = blocksmith_io::MemoryDevice::new(img.to_vec());
+        let fs = blocksmith_fs_ntfs::Ntfs::open(&dev).unwrap().unwrap();
+        (fs.record_offset(n).unwrap() as usize, fs.record_size() as usize)
+    };
+    let mut b = img[off..off + rs].to_vec();
+    apply_fixups(&mut b).unwrap();
+    change(&mut b);
+    protect(&mut b).unwrap();
+    img[off..off + rs].copy_from_slice(&b);
+}
+
+fn ntfs_lookup(img: &[u8], path: &str) -> u64 {
+    let dev = blocksmith_io::MemoryDevice::new(img.to_vec());
+    let fs = blocksmith_fs_ntfs::Ntfs::open(&dev).unwrap().unwrap();
+    let mut cur = 5;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        let f = fs.file(cur).unwrap();
+        let e = fs.read_dir(&f).entries.into_iter().find(|e| e.name.name == part).unwrap();
+        cur = e.reference & 0xFFFF_FFFF_FFFF;
+    }
+    cur
+}
+
+#[test]
+fn ntfs_scan_plan_export_and_repair_in_place() {
+    if !can_make_ntfs() {
+        return;
+    }
+    let e = env();
+    let path = e.dir.path().join("ntfs.img");
+    std::fs::File::create(&path).unwrap().set_len(32 << 20).unwrap();
+    assert!(tool_ok("mkntfs", &["-q", "-F", "-f", "-L", "BSNTFS", path.to_str().unwrap()]));
+    let m = e.dir.path().join("m");
+    std::fs::create_dir_all(&m).unwrap();
+    assert!(tool_ok("ntfs-3g", &[path.to_str().unwrap(), m.to_str().unwrap()]));
+    std::fs::create_dir_all(m.join("docs/viejos")).unwrap();
+    std::fs::write(m.join("leeme.txt"), "hola ntfs").unwrap();
+    std::fs::write(m.join("docs/viejos/carta.txt"), "x".repeat(70_000)).unwrap();
+    for i in 0..300 {
+        std::fs::write(m.join(format!("docs/f{i:04}.txt")), format!("{i}")).unwrap();
+    }
+    assert!(tool_ok("umount", &[m.to_str().unwrap()]));
+    // Daños: «carta.txt» dice estar en un registro que no es carpeta; «leeme.txt», 4 enlaces.
+    let mut img = std::fs::read(&path).unwrap();
+    let carta = ntfs_lookup(&img, "/docs/viejos/carta.txt");
+    let leeme = ntfs_lookup(&img, "/leeme.txt");
+    patch_ntfs_record(&mut img, carta, |r| {
+        let v = fn_value_offset(r);
+        r[v..v + 8].copy_from_slice(&leeme.to_le_bytes());
+    });
+    patch_ntfs_record(&mut img, leeme, |r| r[0x12..0x14].copy_from_slice(&4u16.to_le_bytes()));
+    std::fs::write(&path, &img).unwrap();
+    let original = img;
+
+    let v = e.core.open_image(&path).unwrap().volumes.remove(0);
+    assert_eq!((v.fs_type.as_str(), v.name.as_deref()), ("ntfs", Some("BSNTFS")));
+    assert_eq!((v.capabilities.scan, v.capabilities.rebuild, v.capabilities.write_in_place), ("yes", "yes", "yes"));
+    let sid = e.core.scan(v.id, &mut NullProgress).unwrap();
+    let codes: Vec<String> = e.core.findings(sid).unwrap().into_iter().map(|f| f.code).collect();
+    assert!(codes.iter().any(|c| c == "NTFS_PARENT_INVALID"), "{codes:?}");
+    assert!(codes.iter().any(|c| c == "NTFS_LINK_COUNT"), "{codes:?}");
+    let root = e.core.tree_children("original", sid, None).unwrap();
+    let kids = e.core.tree_children("original", sid, Some(root[0].id)).unwrap();
+    assert!(kids.iter().any(|k| k.name == "leeme.txt"), "{kids:?}");
+
+    let rid = e.core.plan(sid, &mut NullProgress).unwrap();
+    let r = e.core.get_rebuild(rid).unwrap();
+    assert!(r.changes.iter().any(|c| c.change == "moved_to_recovered"), "{:?}", r.changes);
+    let rroot = e.core.tree_children("rebuilt", rid, None).unwrap();
+    let rkids = e.core.tree_children("rebuilt", rid, Some(rroot[0].id)).unwrap();
+    let found = rkids.iter().find(|n| n.name == "found.000").expect("found.000");
+    assert_eq!(e.core.tree_children("rebuilt", rid, Some(found.id)).unwrap()[0].name, "carta.txt");
+
+    let out = e.dir.path().join("ntfs-reparada.img");
+    let res = e.core.export(rid, &out, false, &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    assert!(std::fs::read(&path).unwrap() == original, "exportar no toca el origen");
+    // ntfs-3g monta la imagen reparada y lee el archivo recuperado.
+    let m2 = e.dir.path().join("m2");
+    std::fs::create_dir_all(&m2).unwrap();
+    assert!(tool_ok("ntfs-3g", &["-o", "ro", out.to_str().unwrap(), m2.to_str().unwrap()]));
+    let carta_txt = std::fs::read_to_string(m2.join("found.000/carta.txt"));
+    let _ = std::process::Command::new("umount").arg(&m2).output();
+    assert_eq!(carta_txt.unwrap(), "x".repeat(70_000));
+
+    let pre = e.core.preflight(rid).unwrap();
+    assert!(pre.can_proceed, "{:#?}", pre.checks);
+    let res = e.core.repair_in_place(rid, "BSNTFS", &mut NullProgress).unwrap();
+    assert!(res.verified, "{:?}", res.remaining_findings);
+    assert!(std::fs::read(&path).unwrap() == std::fs::read(&out).unwrap(), "mismo resultado que la exportación");
+    let txs = e.core.transactions().unwrap();
+    e.core.rollback_tx(txs[0].id, false, &mut NullProgress).unwrap();
+    assert!(std::fs::read(&path).unwrap() == original);
+}
+
+/// Offset del valor del primer $FILE_NAME en un registro sin fixups.
+fn fn_value_offset(rec: &[u8]) -> usize {
+    let mut p = u16::from_le_bytes([rec[0x14], rec[0x15]]) as usize;
+    loop {
+        let t = u32::from_le_bytes(rec[p..p + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(rec[p + 4..p + 8].try_into().unwrap()) as usize;
+        if t == 0x30 {
+            return p + u16::from_le_bytes([rec[p + 0x14], rec[p + 0x15]]) as usize;
+        }
+        p += len;
+    }
+}

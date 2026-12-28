@@ -4,10 +4,11 @@ Verificación, recuperación y reconstrucción de directorios de disco para HFS+
 con capa de cifrado, monitorización S.M.A.R.T. y medio de arranque externo.
 
 Plan técnico aprobado: [`docs/BlockSmith-Plan-Tecnico-v3.pdf`](docs/BlockSmith-Plan-Tecnico-v3.pdf).
-Estado actual: **F6 (ext4) completada** — además de analizar, reparar en una imagen nueva (F1–F3), vigilar
+Estado actual: **F7 (NTFS) completada** — además de analizar, reparar en una imagen nueva (F1–F3), vigilar
 la salud de los discos (F4), reparar en el propio origen con copia de deshacer (F5) y trabajar con
 **volúmenes cifrados** (LUKS1/LUKS2 y BitLocker, F6b), BlockSmith verifica y reconstruye **ext2, ext3 y
-ext4** con las mismas vistas, la misma CLI y la misma escritura directa que HFS+.
+ext4** y, en F7, **NTFS** (verificación, reparación de índices y recuperación de archivos), con las
+mismas vistas, la misma CLI y la misma escritura directa que HFS+.
 
 [![CI](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/ci.yml/badge.svg)](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/ci.yml)
 [![HFS+ en macOS](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/macos-hfs.yml/badge.svg)](https://github.com/JoaquinHervasFarru/BlockSmith/actions/workflows/macos-hfs.yml)
@@ -115,6 +116,33 @@ programa externo, debe detectarlo y dar el resultado reparado por sano. Para el 
 transacciones reales y el resultado de BlockSmith debe coincidir bloque a bloque con el de
 `e2fsck -E journal_only`. `scripts/ext4_pending_journal.py <imagen>` deja pendiente en el journal la
 creación de un archivo, para probarlo a mano.
+
+## NTFS
+
+El análisis sigue las etapas de un chkdsk: (0) sector de arranque y su copia, `$MFTMirr`, volumen marcado
+como sucio y `$LogFile` con operaciones pendientes; (1) registros de la MFT (firma, protección contra
+escrituras partidas, atributos, tramos fuera del volumen, clústeres compartidos, tamaños, `$FILE_NAME`);
+(2) índices de carpeta `$I30` (estructura, orden de los nombres con `$UpCase`, entradas a registros
+borrados o reutilizados); (3) conectividad (nombres que no están en el índice de su carpeta, carpetas
+padre que no existen, enlaces); (4) `$Bitmap` y el mapa de bits de la MFT. Lee archivos residentes,
+fragmentados (también con `$ATTRIBUTE_LIST`), dispersos, comprimidos (LZNT1) y flujos alternativos.
+
+La reparación reconstruye los índices de carpeta desde los `$FILE_NAME` de los archivos (árbol B completo),
+lleva a una carpeta nueva `found.000` los archivos cuya carpeta no existe, da una copia propia a los
+bloques compartidos y corrige enlaces, mapas de bits, `$MFTMirr`, la copia del sector de arranque y la
+marca de volumen sucio. Se exporta a una imagen nueva o se aplica en el origen con copia de deshacer; NTFS
+se repara en su sitio, así que un corte se resuelve revirtiendo o completando desde «Transacciones».
+
+- Si `$LogFile` tiene operaciones pendientes, no se repara: hay que montar el volumen una vez en Windows
+  (su formato no es público y aplicarlas o descartarlas a ciegas podría dejarlo peor).
+- **Recuperar archivos** sin tocar el volumen (también los que el índice perdió y los huérfanos):
+  `blocksmith-cli recover <imagen> --to <carpeta en otro disco>`. En la app llegará con la vista de
+  recuperación.
+
+Validación: `mkntfs` y `ntfs-3g` (como programas externos) crean volúmenes con clústeres de 512 B, 4 KB y
+64 KB; cada daño se repara y ntfs-3g debe montar el resultado y leer todos los archivos sin perder
+contenido. En la CI de Windows, el propio Windows formatea el volumen y `chkdsk` debe darlo por sano tras
+cada reparación.
 
 ## Reparar en el propio origen
 

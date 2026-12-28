@@ -116,7 +116,16 @@ fn capabilities(fs_type: &str) -> CapabilitiesDto {
             rebuild: "yes",
             write_in_place: "yes",
             note: Some(
-                "ext2, ext3 y ext4. La reconstrucción se puede exportar a una imagen nueva o aplicar en el propio origen, con copia de deshacer. Si el journal tiene transacciones pendientes, antes hay que montarlo o reproducirlo.".into(),
+                "ext2, ext3 y ext4. La reconstrucción se puede exportar a una imagen nueva o aplicar en el propio origen, con copia de deshacer. Si el journal tiene transacciones pendientes, se aplican sobre una copia antes de analizar.".into(),
+            ),
+        },
+        "ntfs" => CapabilitiesDto {
+            scan: "yes",
+            recover: "no",
+            rebuild: "yes",
+            write_in_place: "yes",
+            note: Some(
+                "Se reconstruyen los índices de carpeta y se recuperan los archivos perdidos (a found.000); la reconstrucción se puede exportar a una imagen nueva o aplicar en el origen, con copia de deshacer. Si $LogFile tiene operaciones pendientes, antes hay que montarlo una vez en Windows. Copiar los archivos a otro disco, de momento, desde la CLI (recover).".into(),
             ),
         },
         "unknown" => CapabilitiesDto {

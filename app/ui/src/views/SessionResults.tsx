@@ -68,7 +68,11 @@ export function SessionResults() {
 
       {finished && (
         <div className="stat-grid">
-          {s.fsType === "ext4" ? (<>
+          {s.fsType === "ntfs" ? (<>
+            <StatTile label="Registros de la MFT en uso" value={s.catalogNodesTotal != null ? formatNumber(s.catalogNodesTotal) : "—"} />
+            <StatTile label="Registros ilegibles" value={s.catalogNodesDamaged ?? "—"} hint={s.catalogNodesDamaged ? "Su contenido no se puede recuperar" : undefined} />
+            <StatTile label="Archivos fragmentados" value={s.fragmentationPct != null ? `${s.fragmentationPct.toLocaleString("es-ES", { maximumFractionDigits: 1 })} %` : "—"} />
+          </>) : s.fsType === "ext4" ? (<>
             <StatTile label="Inodos en uso" value={s.catalogNodesTotal != null ? formatNumber(s.catalogNodesTotal) : "—"} />
             <StatTile label="Inodos con bloques compartidos" value={s.catalogNodesDamaged ?? "—"} hint={s.catalogNodesDamaged ? "La reconstrucción les da una copia propia" : undefined} />
             <StatTile label="Archivos fragmentados" value={s.fragmentationPct != null ? `${s.fragmentationPct.toLocaleString("es-ES", { maximumFractionDigits: 1 })} %` : "—"} />

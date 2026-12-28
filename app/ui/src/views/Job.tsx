@@ -9,6 +9,7 @@ import { useJobs } from "../store/jobs";
 import type { JobKind } from "../types/api";
 
 const HFS_SCAN = ["Cabecera del volumen", "Árbol de extents", "Catálogo: estructura", "Catálogo: coherencia", "Extents y bitmap de asignación"];
+const NTFS_SCAN = ["Sector de arranque y $MFTMirr", "Registros de la MFT", "Índices de carpeta", "Conectividad", "Mapas de bits"];
 const EXT4_SCAN = ["Superbloque y grupos", "Fase 1: inodos y bloques", "Fase 2: directorios", "Fase 3: conectividad",
   "Fase 4: recuento de enlaces", "Fase 5: bitmaps y contadores"];
 
@@ -58,8 +59,11 @@ export function Job() {
     let base = PHASES[job.kind];
     if (FIXED_STEPS.has(job.kind)) return base;
     // El análisis de ext4 tiene sus propias fases: se reconocen por la primera.
-    if ((job.kind === "scan" || job.kind === "plan") && job.log.some((l) => l.phase === EXT4_SCAN[0])) {
-      base = job.kind === "plan" ? [...EXT4_SCAN, "Plan de reconstrucción"] : EXT4_SCAN;
+    // ext4 y NTFS tienen sus propias fases: se reconocen por la primera.
+    for (const own of [EXT4_SCAN, NTFS_SCAN]) {
+      if ((job.kind === "scan" || job.kind === "plan") && job.log.some((l) => l.phase === own[0])) {
+        base = job.kind === "plan" ? [...own, "Plan de reconstrucción"] : own;
+      }
     }
     // Fases que el motor emita y no estén en la lista conocida se añaden al final.
     const extra = job.log.map((l) => l.phase).filter((p) => p && !base.includes(p));

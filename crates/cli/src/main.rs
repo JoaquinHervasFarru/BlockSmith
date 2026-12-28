@@ -25,7 +25,7 @@ struct Cli {
 enum Cmd {
     /// Identifica formato de imagen, particiones y sistemas de archivos.
     Probe { path: PathBuf },
-    /// Escanea un volumen (HFS+/HFSX, ext2/3/4) y lista los hallazgos.
+    /// Escanea un volumen (HFS+/HFSX, ext2/3/4, NTFS) y lista los hallazgos.
     Scan {
         path: PathBuf,
         /// Índice de partición (por defecto, el primer volumen reconocible).
@@ -38,6 +38,17 @@ enum Cmd {
         #[arg(long)]
         tree: bool,
         /// Archivo con la contraseña o la clave de un volumen cifrado («-» = entrada estándar).
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Copia los archivos del volumen a una carpeta, sin modificarlo (NTFS).
+    Recover {
+        path: PathBuf,
+        /// Carpeta de destino (en otro disco).
+        #[arg(long)]
+        to: PathBuf,
+        #[arg(long)]
+        partition: Option<u32>,
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
@@ -117,7 +128,7 @@ fn choose_volume(dev: &dyn BlockDevice, partition: Option<u32>, secret: Option<&
             return Ok(Target { start, len, label: format!("{label} ({scheme})"), layer: Some((layer, unlocked)) });
         }
     }
-    bail!("no se encontró ningún volumen HFS+/HFSX ni ext2/3/4")
+    bail!("no se encontró ningún volumen HFS+/HFSX, ext2/3/4 ni NTFS")
 }
 
 fn scheme_name(layer: &Layer) -> String {
@@ -219,6 +230,7 @@ fn main() -> anyhow::Result<()> {
                                 if h.wrapped { " (en wrapper HFS)" } else { "" }
                             ),
                             AnyVolume::Ext4(e) => ext_flavour(&e.sb).into(),
+                            AnyVolume::Ntfs(n) => format!("NTFS {}.{}", n.version.0, n.version.1),
                         };
                         format!(
                             "{kind}{} · bloques de {} B · {} bloques · {}",
@@ -255,7 +267,12 @@ fn main() -> anyhow::Result<()> {
             let s = &r.stats;
             println!();
             println!("Volumen «{}» · {:?}", r.info.name.as_deref().unwrap_or("?"), r.info.kind);
-            if a.summary.fs_type != "ext4" {
+            if a.summary.fs_type == "ntfs" {
+                println!(
+                    "  {} archivos · {} carpetas · {} registros de la MFT en uso ({} ilegibles) · {:.1} % de archivos fragmentados",
+                    s.files, s.folders, s.nodes_total, s.nodes_damaged, s.fragmentation_pct
+                );
+            } else if a.summary.fs_type != "ext4" {
                 println!("  {} archivos · {} carpetas · catálogo de {} nodos ({} dañados) · {:.1} % de espacio sin usar en hojas",
                     s.files, s.folders, s.nodes_total, s.nodes_damaged, s.fragmentation_pct);
             } else {
@@ -289,6 +306,23 @@ fn main() -> anyhow::Result<()> {
             if tree {
                 println!();
                 print_tree(&a.entries, a.root_id);
+            }
+        }
+        Cmd::Recover { path, to, partition, key_file } => {
+            let dev = open_image(&path).with_context(|| format!("no se pudo abrir {}", path.display()))?;
+            let secret = key_file.as_deref().map(read_secret).transpose()?;
+            let t = choose_volume(dev.as_ref(), partition, secret.as_ref())?;
+            let slice = Slice::new(dev.as_ref(), t.start, t.len)?;
+            let plain = plain_view(&slice, &t);
+            eprintln!("Recuperando {} en {} (el origen no se modifica)…", t.label, to.display());
+            let r = blocksmith_engine::recover(plain.as_ref(), &to, &mut CliProgress { quiet: false })?;
+            println!("{} archivos copiados ({})", r.files_copied, human(r.bytes_copied));
+            if !r.failed.is_empty() {
+                println!("No se pudieron copiar {}:", r.failed.len());
+                for f in r.failed.iter().take(50) {
+                    println!("  · {f}");
+                }
+                std::process::exit(1);
             }
         }
         Cmd::Rebuild { path, out, partition, dry_run, all, key_file, plain_output } => {

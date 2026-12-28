@@ -6,15 +6,18 @@ use blocksmith_fs_ext4::check::Ext4Scan;
 use blocksmith_fs_ext4::Ext4;
 use blocksmith_fs_hfsplus::check::HfsScan;
 use blocksmith_fs_hfsplus::Volume as HfsVolume;
+use blocksmith_fs_ntfs::check::NtfsScan;
+use blocksmith_fs_ntfs::Ntfs;
 use blocksmith_io::BlockDevice;
 
 /// Tipos de sistema de archivos que este motor sabe analizar y reconstruir.
-pub const SUPPORTED: &[&str] = &["hfsplus", "hfsx", "ext4"];
+pub const SUPPORTED: &[&str] = &["hfsplus", "hfsx", "ext4", "ntfs"];
 
 /// Volumen abierto, del formato que sea.
 pub enum AnyVolume<'a> {
     Hfs(Box<HfsVolume<'a>>),
     Ext4(Box<Ext4<'a>>),
+    Ntfs(Box<Ntfs<'a>>),
 }
 
 /// Datos de cabecera para listar el volumen sin analizarlo.
@@ -39,9 +42,14 @@ impl<'a> AnyVolume<'a> {
             return Ok(Some(Self::Hfs(Box::new(v))));
         }
         match Ext4::open(dev) {
-            Ok(Some(fs)) => Ok(Some(Self::Ext4(Box::new(fs)))),
+            Ok(Some(fs)) => return Ok(Some(Self::Ext4(Box::new(fs)))),
+            Ok(None) => {}
+            Err(e) => return Err(FsError::Invalid(format!("ext4: {e}"))),
+        }
+        match Ntfs::open(dev) {
+            Ok(Some(fs)) => Ok(Some(Self::Ntfs(Box::new(fs)))),
             Ok(None) => Ok(None),
-            Err(e) => Err(FsError::Invalid(format!("ext4: {e}"))),
+            Err(e) => Err(FsError::Invalid(format!("NTFS: {e}"))),
         }
     }
 
@@ -50,6 +58,7 @@ impl<'a> AnyVolume<'a> {
             Self::Hfs(v) if v.vh.is_hfsx() => "hfsx",
             Self::Hfs(_) => "hfsplus",
             Self::Ext4(_) => "ext4",
+            Self::Ntfs(_) => "ntfs",
         }
     }
 
@@ -84,6 +93,30 @@ impl<'a> AnyVolume<'a> {
                     journaled: sb.has_compat(compat::HAS_JOURNAL),
                 }
             }
+            Self::Ntfs(fs) => {
+                let total = fs.boot.total_clusters();
+                let free = fs
+                    .file(blocksmith_fs_ntfs::mft::sys::BITMAP)
+                    .and_then(|b| fs.read_data(&b, ""))
+                    .map(|b| {
+                        let used: u64 = (0..total)
+                            .filter(|c| b.get((c / 8) as usize).is_some_and(|x| x & (1 << (c % 8)) != 0))
+                            .count() as u64;
+                        total - used
+                    })
+                    .unwrap_or(0);
+                VolumeSummary {
+                    fs_type: "ntfs",
+                    name: fs.volume_name.clone(),
+                    block_size: fs.boot.cluster_size,
+                    total_blocks: total,
+                    free_blocks: free,
+                    file_count: None,
+                    folder_count: None,
+                    case_sensitive: false,
+                    journaled: true,
+                }
+            }
         }
     }
 
@@ -91,6 +124,7 @@ impl<'a> AnyVolume<'a> {
         Ok(match self {
             Self::Hfs(v) => AnyScan::Hfs(Box::new(blocksmith_fs_hfsplus::scan_volume(v, progress)?)),
             Self::Ext4(fs) => AnyScan::Ext4(Box::new(blocksmith_fs_ext4::check::scan_volume(fs, progress)?)),
+            Self::Ntfs(fs) => AnyScan::Ntfs(Box::new(blocksmith_fs_ntfs::check::scan_volume(fs, progress)?)),
         })
     }
 
@@ -99,6 +133,7 @@ impl<'a> AnyVolume<'a> {
         match (self, scan) {
             (Self::Hfs(v), AnyScan::Hfs(s)) => blocksmith_fs_hfsplus::rebuild::plan_rebuild(v, s),
             (Self::Ext4(fs), AnyScan::Ext4(s)) => blocksmith_fs_ext4::rebuild::plan_rebuild(fs, s),
+            (Self::Ntfs(fs), AnyScan::Ntfs(s)) => blocksmith_fs_ntfs::rebuild::plan_rebuild(fs, s),
             _ => Err(FsError::Invalid("el análisis es de otro sistema de archivos".into())),
         }
     }
@@ -108,6 +143,7 @@ impl<'a> AnyVolume<'a> {
 pub enum AnyScan {
     Hfs(Box<HfsScan>),
     Ext4(Box<Ext4Scan>),
+    Ntfs(Box<NtfsScan>),
 }
 
 impl AnyScan {
@@ -115,6 +151,7 @@ impl AnyScan {
         match self {
             Self::Hfs(s) => &s.result,
             Self::Ext4(s) => &s.result,
+            Self::Ntfs(s) => &s.result,
         }
     }
 
@@ -123,6 +160,7 @@ impl AnyScan {
         match self {
             Self::Hfs(s) => (2, s.catalog.entries()),
             Self::Ext4(s) => (blocksmith_fs_ext4::inode::ino::ROOT as u64, s.entries()),
+            Self::Ntfs(s) => (blocksmith_fs_ntfs::mft::sys::ROOT, s.entries()),
         }
     }
 
@@ -131,6 +169,7 @@ impl AnyScan {
         match self {
             Self::Hfs(s) => s.result.findings.iter().any(|f| f.code == "HFS_JOURNAL_PENDING"),
             Self::Ext4(s) => s.journal_pending,
+            Self::Ntfs(s) => s.logfile_pending,
         }
     }
 }
@@ -206,7 +245,7 @@ pub fn analyze(dev: &dyn BlockDevice, progress: &mut dyn Progress, with_plan: bo
             progress.phase("Journal");
             Some(plan_replay(fs))
         }
-        AnyVolume::Hfs(_) => None,
+        AnyVolume::Hfs(_) | AnyVolume::Ntfs(_) => None,
     };
     match replay {
         Some(Ok(Some(replay))) => {
@@ -352,4 +391,21 @@ fn merge_replay(replay: &Replay, bs: u64, plan: &mut RebuildPlan) {
             note: Some(note),
         },
     );
+}
+
+/// Copia el contenido del volumen a `dest` sin escribir en él (de momento, NTFS).
+pub fn recover(
+    dev: &dyn BlockDevice,
+    dest: &std::path::Path,
+    progress: &mut dyn Progress,
+) -> FsResult<blocksmith_fs_core::RecoverResult> {
+    match AnyVolume::open(dev)? {
+        Some(AnyVolume::Ntfs(fs)) => {
+            let scan = blocksmith_fs_ntfs::check::scan_volume(&fs, progress)?;
+            progress.phase("Copiando archivos");
+            blocksmith_fs_ntfs::recover::recover(&fs, &scan, dest, progress)
+        }
+        Some(_) => Err(FsError::Unsupported("la recuperación de archivos aún solo está disponible para NTFS")),
+        None => Err(FsError::Invalid("no hay un sistema de archivos reconocible".into())),
+    }
 }

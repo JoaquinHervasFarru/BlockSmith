@@ -428,6 +428,7 @@ dependencies = [
  "blocksmith-engine",
  "blocksmith-fs-core",
  "blocksmith-fs-hfsplus",
+ "blocksmith-fs-ntfs",
  "blocksmith-health",
  "blocksmith-helper",
  "blocksmith-io",
@@ -508,6 +509,7 @@ dependencies = [
  "blocksmith-fs-core",
  "blocksmith-fs-ext4",
  "blocksmith-fs-hfsplus",
+ "blocksmith-fs-ntfs",
  "blocksmith-io",
  "serde_json",
 ]

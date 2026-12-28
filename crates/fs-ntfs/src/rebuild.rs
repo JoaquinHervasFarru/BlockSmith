@@ -405,8 +405,17 @@ pub fn plan_rebuild(fs: &Ntfs, scan: &NtfsScan) -> FsResult<RebuildPlan> {
         recs.insert(*fnum, (WritePhase::Data, nb));
         kids.entry(sys::ROOT).or_default().push(Key { reference: make_reference(*fnum, *fseq), file_name: fnv });
     }
+    // Contenido nuevo de cada carpeta reindexada (sin nombres DOS), para el árbol final.
+    let mut new_children: BTreeMap<u64, Vec<(u64, FileName)>> = BTreeMap::new();
     for d in &to_index {
         let mut keys = kids.remove(d).unwrap_or_default();
+        new_children.insert(
+            *d,
+            keys.iter()
+                .filter_map(|k| FileName::parse(&k.file_name).map(|n| (reference(k.reference).0, n)))
+                .filter(|(_, n)| n.namespace != namespace::DOS)
+                .collect(),
+        );
         keys.sort_by(|a, b| {
             let (x, y) = (FileName::parse(&a.file_name), FileName::parse(&b.file_name));
             match (x, y) {
@@ -697,67 +706,64 @@ pub fn plan_rebuild(fs: &Ntfs, scan: &NtfsScan) -> FsResult<RebuildPlan> {
         });
     }
 
-    // ── Árbol resultante ────────────────────────────────────────────────────
-    let mut tree_after: Vec<TreeEntry> = Vec::new();
-    let stale: BTreeSet<(u64, u64)> = scan.stale_entries.iter().map(|(d, r)| (*d, reference(*r).0)).collect();
-    for e in scan.entries() {
-        if scan.damaged_records.contains(&e.id) || stale.contains(&(e.parent, e.id)) || reparented.contains_key(&e.id) {
-            continue;
-        }
-        tree_after.push(e);
-    }
-    for (n, name) in &scan.missing_entries {
-        let (p, _) = reference(name.parent);
-        if scan.files.get(&p).is_some_and(|x| x.is_dir) && !tree_after.iter().any(|e| e.id == *n && e.parent == p) {
-            let info = &scan.files[n];
+    // ── Árbol resultante y cambios por elemento ─────────────────────────────
+    let mut tree_after: Vec<TreeEntry> = scan
+        .entries()
+        .into_iter()
+        .filter(|e| e.id == sys::ROOT || (!to_index.contains(&e.parent) && !scan.damaged_records.contains(&e.id)))
+        .collect();
+    let old: BTreeSet<(u64, u64, String)> = scan
+        .children
+        .iter()
+        .flat_map(|(d, k)| k.iter().map(move |e| (*d, reference(e.reference).0, e.name.name.clone())))
+        .collect();
+    for (d, entries) in &new_children {
+        for (n, name) in entries {
+            if *n == *d || (*d == sys::ROOT && (*n < sys::FIRST_USER || name.name.starts_with('$'))) {
+                continue;
+            }
+            let is_found = found.as_ref().is_some_and(|f| f.0 == *n);
+            let info = scan.files.get(n);
             tree_after.push(TreeEntry {
                 id: *n,
-                parent: p,
+                parent: *d,
                 name: name.name.clone(),
-                is_folder: info.is_dir,
-                size_bytes: info.size,
+                is_folder: is_found || info.is_some_and(|x| x.is_dir),
+                size_bytes: info.map(|x| x.size).unwrap_or(0),
             });
+            if !is_found && !reparented.contains_key(n) && !old.contains(&(*d, *n, name.name.clone())) {
+                diff.push(DiffEntry {
+                    object_id: *n,
+                    change: DiffChange::Recovered,
+                    old_path: None,
+                    new_path: Some(name.name.clone()),
+                    is_folder: info.is_some_and(|x| x.is_dir),
+                    size_bytes: info.map(|x| x.size).unwrap_or(0),
+                    note: Some("no estaba en el índice de su carpeta: se vuelve a añadir".into()),
+                });
+            }
+        }
+    }
+    for (d, n, name) in &old {
+        if !to_index.contains(d) || (*d == sys::ROOT && (*n < sys::FIRST_USER || name.starts_with('$'))) || n == d {
+            continue;
+        }
+        let still = new_children.get(d).is_some_and(|k| k.iter().any(|(m, x)| m == n && x.name == *name));
+        if !still && !reparented.contains_key(n) {
             diff.push(DiffEntry {
                 object_id: *n,
-                change: DiffChange::Recovered,
-                old_path: None,
-                new_path: Some(name.name.clone()),
-                is_folder: info.is_dir,
-                size_bytes: info.size,
-                note: Some("no estaba en el índice de su carpeta: se vuelve a añadir".into()),
+                change: DiffChange::Dropped,
+                old_path: Some(name.clone()),
+                new_path: None,
+                is_folder: false,
+                size_bytes: 0,
+                note: Some(if scan.damaged_records.contains(n) {
+                    "el registro del archivo es ilegible".into()
+                } else {
+                    "la entrada del índice no correspondía a ningún archivo con ese nombre".into()
+                }),
             });
         }
-    }
-    if let Some((fnum, _, fname)) = &found {
-        tree_after.push(TreeEntry {
-            id: *fnum,
-            parent: sys::ROOT,
-            name: fname.clone(),
-            is_folder: true,
-            size_bytes: 0,
-        });
-        for o in &scan.orphans {
-            let info = &scan.files[o];
-            tree_after.push(TreeEntry {
-                id: *o,
-                parent: *fnum,
-                name: name_of(*o),
-                is_folder: info.is_dir,
-                size_bytes: info.size,
-            });
-        }
-    }
-    for (d, r) in &scan.stale_entries {
-        let name = scan.children.get(d).and_then(|k| k.iter().find(|e| e.reference == *r)).map(|e| e.name.name.clone());
-        diff.push(DiffEntry {
-            object_id: reference(*r).0,
-            change: DiffChange::Dropped,
-            old_path: name,
-            new_path: None,
-            is_folder: false,
-            size_bytes: 0,
-            note: Some(format!("la entrada de la carpeta {d} apuntaba a un registro borrado o reutilizado")),
-        });
     }
     let recovered =
         diff.iter().filter(|d| matches!(d.change, DiffChange::Recovered | DiffChange::MovedToRecovered)).count();
