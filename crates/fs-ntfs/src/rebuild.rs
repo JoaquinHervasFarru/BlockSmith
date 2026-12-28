@@ -163,7 +163,8 @@ pub fn plan_rebuild(fs: &Ntfs, scan: &NtfsScan) -> FsResult<RebuildPlan> {
             .map(|i| format!("found.{i:03}"))
             .find(|n| !root_names.contains(n))
             .ok_or_else(|| err("no hay un nombre libre para la carpeta de recuperados"))?;
-        let n = (24..records)
+        let usable = fs.mft_initialized / rs as u64;
+        let n = (24..records.min(usable))
             .find(|r| !used_records.get(*r) && !scan.damaged_records.contains(r))
             .ok_or(FsError::Unsupported("no queda ningún registro libre en la MFT para la carpeta de recuperados"))?;
         let old_seq = fs.record(n).map(|r| r.sequence).unwrap_or(0);

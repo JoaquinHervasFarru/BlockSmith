@@ -303,9 +303,22 @@ pub fn scan_volume(fs: &Ntfs, progress: &mut dyn Progress) -> FsResult<NtfsScan>
             }
         }
         let marked = mft_bitmap.get(n);
+        // Más allá de lo inicializado de la MFT, los registros están reservados aunque el
+        // mapa de bits los marque: no se leen ni cuentan como dañados.
+        if (n + 1) * fs.record_size() > fs.mft_initialized {
+            if marked {
+                used_records.set(n);
+            }
+            continue;
+        }
         let rec = match fs.record(n) {
             Ok(r) => r,
             Err(RecordError::NoSignature) if !marked => continue,
+            // Registro aún sin preparar (todo ceros) pero reservado en el mapa de bits.
+            Err(RecordError::NoSignature) if fs.raw_record(n).is_ok_and(|b| b.iter().all(|x| *x == 0)) => {
+                used_records.set(n);
+                continue;
+            }
             Err(e) => {
                 if marked {
                     damaged_records.insert(n);

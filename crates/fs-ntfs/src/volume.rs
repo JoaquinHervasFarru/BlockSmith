@@ -18,6 +18,9 @@ pub struct Ntfs<'a> {
     /// Tramos de la propia MFT y su tamaño en bytes.
     pub mft_runs: Vec<Run>,
     pub mft_size: u64,
+    /// Bytes inicializados de la MFT: los registros que quedan más allá están reservados
+    /// (Windows los marca al ampliar la MFT antes de prepararlos).
+    pub mft_initialized: u64,
     /// Tabla de mayúsculas del volumen ($UpCase), para comparar nombres.
     pub upcase: Vec<u16>,
     pub volume_name: Option<String>,
@@ -87,6 +90,7 @@ impl<'a> Ntfs<'a> {
             boot,
             mft_runs: Vec::new(),
             mft_size: 0,
+            mft_initialized: 0,
             upcase: ascii_upcase(),
             volume_name: None,
             version: (0, 0),
@@ -94,10 +98,11 @@ impl<'a> Ntfs<'a> {
         };
         let mut frags: Vec<Attribute> = r0.attrs(kind::DATA, "").cloned().collect();
         let first = frags.iter().find(|a| matches!(a.body, Body::NonResident { start_vcn: 0, .. }));
-        let Some(Body::NonResident { size, .. }) = first.map(|a| &a.body) else {
+        let Some(Body::NonResident { size, initialized, .. }) = first.map(|a| &a.body) else {
             return Err("la MFT no tiene $DATA".into());
         };
         fs.mft_size = *size;
+        fs.mft_initialized = *initialized;
         fs.mft_runs = runs_of(&frags.iter().collect::<Vec<_>>());
         // MFT fragmentada en registros de extensión (volúmenes muy grandes).
         if let Some(list) = r0.attrs(kind::ATTRIBUTE_LIST, "").next() {
