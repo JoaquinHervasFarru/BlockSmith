@@ -143,8 +143,9 @@ se repara en su sitio, así que un corte se resuelve revirtiendo o completando d
 
 Validación: `mkntfs` y `ntfs-3g` (como programas externos) crean volúmenes con clústeres de 512 B, 4 KB y
 64 KB; cada daño se repara y ntfs-3g debe montar el resultado y leer todos los archivos sin perder
-contenido. En la CI de Windows, el propio Windows formatea el volumen y `chkdsk` debe darlo por sano tras
-cada reparación.
+contenido. En la CI de Windows, el propio Windows formatea el volumen (con nombres cortos 8.3), BlockSmith
+no debe encontrar nada en él y, tras reparar cada daño, `chkdsk` debe darlo por sano (antes de reparar,
+`chkdsk` detecta 9 de los 14 daños; los otros 5 no los mira su análisis en línea).
 
 ## Reparar en el propio origen
 
