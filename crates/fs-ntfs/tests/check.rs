@@ -72,7 +72,6 @@ fn healthy_volumes_have_no_findings() {
 
 #[test]
 fn each_damage_is_detected() {
-    use blocksmith_fs_ntfs::attributes::kind;
     use common::damage::*;
     if !can_mount() {
         eprintln!("sin ntfs-3g/FUSE o sin root: se omite");
@@ -80,125 +79,8 @@ fn each_damage_is_detected() {
     }
     let dir = tempfile::tempdir().unwrap();
     let base = build(dir.path(), "base", &[], 48, 4096);
-    type Damage = (&'static str, &'static str, Box<dyn Fn(&mut Vec<u8>)>);
-    let damages: Vec<Damage> = vec![
-        (
-            "enlaces",
-            "NTFS_LINK_COUNT",
-            Box::new(|img| {
-                let n = lookup(img, "/corto.txt");
-                patch_record(img, n, |r| r[0x12..0x14].copy_from_slice(&5u16.to_le_bytes()));
-            }),
-        ),
-        (
-            "registro sin firma",
-            "NTFS_RECORD_DAMAGED",
-            Box::new(|img| {
-                let n = lookup(img, "/carpeta/a/b/c/profundo.txt");
-                let r = record_range(img, n);
-                img[r.start..r.start + 4].copy_from_slice(b"XXXX");
-            }),
-        ),
-        (
-            "escritura partida",
-            "NTFS_RECORD_DAMAGED",
-            Box::new(|img| {
-                let n = lookup(img, "/vacio.txt");
-                let r = record_range(img, n);
-                img[r.start + 1022] ^= 0xFF;
-            }),
-        ),
-        (
-            "clúster en uso marcado libre",
-            "NTFS_BITMAP_UNDERALLOC",
-            Box::new(|img| {
-                let c = first_cluster(img, lookup(img, "/grande.bin"));
-                flip_cluster_bit(img, c);
-            }),
-        ),
-        (
-            "clúster libre marcado en uso",
-            "NTFS_BITMAP_LEAK",
-            Box::new(|img| {
-                let c = free_cluster(img);
-                flip_cluster_bit(img, c);
-            }),
-        ),
-        (
-            "registro en uso marcado libre",
-            "NTFS_MFT_BITMAP_UNDERALLOC",
-            Box::new(|img| {
-                let n = lookup(img, "/corto.txt");
-                flip_record_bit(img, n);
-            }),
-        ),
-        (
-            "padre cambiado",
-            "NTFS_NOT_IN_INDEX",
-            Box::new(|img| {
-                let n = lookup(img, "/carpeta/a/b/c/profundo.txt");
-                patch_record(img, n, |r| {
-                    let v = resident_value_offset(r, kind::FILE_NAME);
-                    // Raíz (registro 5, secuencia 5).
-                    r[v..v + 8].copy_from_slice(&(5u64 | 5u64 << 48).to_le_bytes());
-                });
-            }),
-        ),
-        (
-            "secuencia cambiada",
-            "NTFS_INDEX_STALE",
-            Box::new(|img| {
-                let n = lookup(img, "/corto.txt");
-                patch_record(img, n, |r| {
-                    let s = u16::from_le_bytes([r[0x10], r[0x11]]).wrapping_add(7);
-                    r[0x10..0x12].copy_from_slice(&s.to_le_bytes());
-                });
-            }),
-        ),
-        (
-            "clústeres compartidos",
-            "NTFS_CLUSTER_DUPLICATE",
-            Box::new(|img| {
-                let (a, b) = (lookup(img, "/relleno/r00001"), lookup(img, "/relleno/r00003"));
-                share_clusters(img, a, b);
-            }),
-        ),
-        (
-            "índice desordenado",
-            "NTFS_INDEX_ORDER",
-            Box::new(|img| {
-                let d = lookup(img, "/muchos");
-                scramble_index_entry(img, d, 3);
-            }),
-        ),
-        (
-            "$MFTMirr distinto",
-            "NTFS_MFTMIRR",
-            Box::new(|img| {
-                let o = attr_byte_offset(img, 1, kind::DATA, "", 0x200);
-                img[o] ^= 0x01;
-            }),
-        ),
-        (
-            "copia del arranque distinta",
-            "NTFS_BOOT_BACKUP",
-            Box::new(|img| {
-                let n = img.len();
-                img[n - 512 + 0x48] ^= 0xFF;
-            }),
-        ),
-        (
-            "volumen sucio",
-            "NTFS_VOLUME_DIRTY",
-            Box::new(|img| {
-                patch_record(img, 3, |r| {
-                    let v = resident_value_offset(r, kind::VOLUME_INFORMATION);
-                    r[v + 0x0A] |= 0x01;
-                });
-            }),
-        ),
-    ];
-    for (what, code, apply) in &damages {
+    let damages = damages();
+    for (what, code, _, apply) in &damages {
         let mut img = base.clone();
         apply(&mut img);
         let s = scan(&img);

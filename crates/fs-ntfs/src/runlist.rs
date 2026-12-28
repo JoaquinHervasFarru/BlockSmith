@@ -22,8 +22,9 @@ pub fn decode(b: &[u8], start_vcn: u64) -> Result<Vec<Run>, String> {
         for i in 0..ls {
             len |= (b[p + i] as u64) << (8 * i);
         }
-        if len == 0 {
-            return Err("tramo de longitud cero".into());
+        // La longitud también va con signo: con el bit alto del último byte sería negativa.
+        if len == 0 || b[p + ls - 1] & 0x80 != 0 {
+            return Err(format!("tramo de longitud no válida en el byte {}", p - 1));
         }
         p += ls;
         let run_lcn = if os == 0 {
@@ -52,13 +53,13 @@ pub fn decode(b: &[u8], start_vcn: u64) -> Result<Vec<Run>, String> {
 
 /// Codifica una runlist (para reescribir atributos).
 pub fn encode(runs: &[Run]) -> Vec<u8> {
-    let bytes_for = |v: u64| (1..=8).find(|n| *n == 8 || v >> (8 * n) == 0).unwrap_or(8);
     let signed_bytes =
         |v: i64| (1..=8).find(|n| *n == 8 || (v >> (8 * n - 1) == 0 || v >> (8 * n - 1) == -1)).unwrap_or(8);
     let mut out = Vec::new();
     let mut prev = 0i64;
     for r in runs {
-        let ls = bytes_for(r.len);
+        // La longitud se lee con signo: necesita un byte más si su bit alto queda puesto.
+        let ls = signed_bytes(r.len as i64);
         let (os, off) = match r.lcn {
             Some(l) => {
                 let off = l as i64 - prev;
@@ -94,5 +95,11 @@ mod tests {
         );
         assert_eq!(decode(&encode(&r), 0).unwrap(), r);
         assert!(decode(&[0x21, 0x10], 0).is_err());
+        // 200 clústeres: en un byte sería negativo; se codifica con dos.
+        let r = vec![Run { vcn: 0, lcn: Some(0x4A32), len: 200 }];
+        let e = encode(&r);
+        assert_eq!(e[0] & 0x0F, 2);
+        assert_eq!(decode(&e, 0).unwrap(), r);
+        assert!(decode(&[0x11, 0xC8, 0x10, 0x00], 0).is_err());
     }
 }

@@ -565,6 +565,7 @@ version = "0.1.0"
 dependencies = [
  "blocksmith-fs-core",
  "blocksmith-io",
+ "blocksmith-rebuilder",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",

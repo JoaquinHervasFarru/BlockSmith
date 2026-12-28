@@ -7,7 +7,10 @@ pub mod check;
 pub mod index_i30;
 pub mod lznt1;
 pub mod mft;
+pub mod rebuild;
+pub mod recover;
 pub mod runlist;
 pub mod volume;
+pub mod write;
 
 pub use volume::Ntfs;

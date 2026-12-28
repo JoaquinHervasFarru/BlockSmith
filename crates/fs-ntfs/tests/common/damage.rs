@@ -142,3 +142,151 @@ pub fn scramble_index_entry(img: &mut [u8], d: u64, which: usize) {
     protect(&mut b).unwrap();
     img[off..off + bs].copy_from_slice(&b);
 }
+
+/// (descripción, código esperado, ¿destruye datos por sí mismo?, cómo se aplica)
+pub type Damage = (&'static str, &'static str, bool, Box<dyn Fn(&mut Vec<u8>)>);
+
+pub fn damages() -> Vec<Damage> {
+    vec![
+        (
+            "enlaces",
+            "NTFS_LINK_COUNT",
+            false,
+            Box::new(|img| {
+                let n = lookup(img, "/corto.txt");
+                patch_record(img, n, |r| r[0x12..0x14].copy_from_slice(&5u16.to_le_bytes()));
+            }),
+        ),
+        (
+            "registro sin firma",
+            "NTFS_RECORD_DAMAGED",
+            true,
+            Box::new(|img| {
+                let n = lookup(img, "/carpeta/a/b/c/profundo.txt");
+                let r = record_range(img, n);
+                img[r.start..r.start + 4].copy_from_slice(b"XXXX");
+            }),
+        ),
+        (
+            "escritura partida",
+            "NTFS_RECORD_DAMAGED",
+            true,
+            Box::new(|img| {
+                let n = lookup(img, "/vacio.txt");
+                let r = record_range(img, n);
+                img[r.start + 1022] ^= 0xFF;
+            }),
+        ),
+        (
+            "clúster en uso marcado libre",
+            "NTFS_BITMAP_UNDERALLOC",
+            false,
+            Box::new(|img| {
+                let c = first_cluster(img, lookup(img, "/grande.bin"));
+                flip_cluster_bit(img, c);
+            }),
+        ),
+        (
+            "clúster libre marcado en uso",
+            "NTFS_BITMAP_LEAK",
+            false,
+            Box::new(|img| {
+                let c = free_cluster(img);
+                flip_cluster_bit(img, c);
+            }),
+        ),
+        (
+            "registro en uso marcado libre",
+            "NTFS_MFT_BITMAP_UNDERALLOC",
+            false,
+            Box::new(|img| {
+                let n = lookup(img, "/corto.txt");
+                flip_record_bit(img, n);
+            }),
+        ),
+        (
+            "padre cambiado",
+            "NTFS_NOT_IN_INDEX",
+            false,
+            Box::new(|img| {
+                let n = lookup(img, "/carpeta/a/b/c/profundo.txt");
+                patch_record(img, n, |r| {
+                    let v = resident_value_offset(r, kind::FILE_NAME);
+                    r[v..v + 8].copy_from_slice(&(5u64 | 5u64 << 48).to_le_bytes());
+                });
+            }),
+        ),
+        (
+            "padre no válido",
+            "NTFS_PARENT_INVALID",
+            false,
+            Box::new(|img| {
+                let n = lookup(img, "/carpeta/a/b/c/profundo.txt");
+                let not_dir = lookup(img, "/corto.txt");
+                patch_record(img, n, |r| {
+                    let v = resident_value_offset(r, kind::FILE_NAME);
+                    r[v..v + 8].copy_from_slice(&not_dir.to_le_bytes());
+                });
+            }),
+        ),
+        (
+            "secuencia cambiada",
+            "NTFS_INDEX_STALE",
+            false,
+            Box::new(|img| {
+                let n = lookup(img, "/corto.txt");
+                patch_record(img, n, |r| {
+                    let s = u16::from_le_bytes([r[0x10], r[0x11]]).wrapping_add(7);
+                    r[0x10..0x12].copy_from_slice(&s.to_le_bytes());
+                });
+            }),
+        ),
+        (
+            "clústeres compartidos",
+            "NTFS_CLUSTER_DUPLICATE",
+            true,
+            Box::new(|img| {
+                let (a, b) = (lookup(img, "/relleno/r00001"), lookup(img, "/relleno/r00003"));
+                share_clusters(img, a, b);
+            }),
+        ),
+        (
+            "índice desordenado",
+            "NTFS_INDEX_ORDER",
+            false,
+            Box::new(|img| {
+                let d = lookup(img, "/muchos");
+                scramble_index_entry(img, d, 3);
+            }),
+        ),
+        (
+            "$MFTMirr distinto",
+            "NTFS_MFTMIRR",
+            false,
+            Box::new(|img| {
+                let o = attr_byte_offset(img, 1, kind::DATA, "", 0x200);
+                img[o] ^= 0x01;
+            }),
+        ),
+        (
+            "copia del arranque distinta",
+            "NTFS_BOOT_BACKUP",
+            false,
+            Box::new(|img| {
+                let n = img.len();
+                img[n - 512 + 0x48] ^= 0xFF;
+            }),
+        ),
+        (
+            "volumen sucio",
+            "NTFS_VOLUME_DIRTY",
+            false,
+            Box::new(|img| {
+                patch_record(img, 3, |r| {
+                    let v = resident_value_offset(r, kind::VOLUME_INFORMATION);
+                    r[v + 0x0A] |= 0x01;
+                });
+            }),
+        ),
+    ]
+}
