@@ -48,22 +48,40 @@ fn diskpart(dir: &Path, script: &str) -> String {
     run("diskpart", &["/s", p.to_str().unwrap()]).1
 }
 
+fn letter_present() -> bool {
+    Path::new(&format!("{LETTER}:\\")).exists()
+}
+
+/// Conecta el disco virtual con la letra de prueba; falla si la letra ya estaba ocupada
+/// (sería otro disco) o si no aparece.
 fn attach(dir: &Path, vhd: &Path) {
-    diskpart(
+    assert!(!letter_present(), "{LETTER}: sigue ocupada por otro disco antes de conectar {}", vhd.display());
+    let out = diskpart(
         dir,
         &format!("select vdisk file=\"{}\"\nattach vdisk\nselect partition 1\nassign letter={LETTER}\n", vhd.display()),
     );
-}
-
-fn detach(dir: &Path, vhd: &Path) {
-    diskpart(dir, &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
-    // Windows tarda un poco en soltar el archivo tras desconectar el disco.
-    for _ in 0..30 {
-        if std::fs::OpenOptions::new().write(true).open(vhd).is_ok() {
+    for _ in 0..40 {
+        if letter_present() {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    panic!("{} no aparece como {LETTER}:\n{out}", vhd.display());
+}
+
+/// Desconecta el disco virtual y comprueba que la letra queda libre y el archivo suelto.
+fn detach(dir: &Path, vhd: &Path) {
+    let mut out = String::new();
+    for _ in 0..10 {
+        out = diskpart(dir, &format!("select vdisk file=\"{}\"\ndetach vdisk\n", vhd.display()));
+        for _ in 0..20 {
+            if !letter_present() && std::fs::OpenOptions::new().write(true).open(vhd).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+    panic!("no se pudo desconectar {}:\n{out}", vhd.display());
 }
 
 /// (inicio, longitud) de la primera partición MBR del disco virtual.
